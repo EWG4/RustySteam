@@ -28,6 +28,11 @@ pub enum WebPage {
         app_id: u32,
         hash_name: String,
     },
+    /// An item of the Points Shop.
+    Reward {
+        app_id: u32,
+        id: u32,
+    },
     /// A published file.
     File(u64),
     /// A topic in the discussions, by its path.
@@ -72,6 +77,7 @@ impl WebPage {
             Self::MarketItem { app_id, hash_name } => {
                 format!("{COMMUNITY}/market/{}", market::path(*app_id, hash_name))
             }
+            Self::Reward { app_id, id } => format!("{STORE}/points/shop/app/{app_id}/reward/{id}"),
             Self::File(id) => format!("{COMMUNITY}/sharedfiles/filedetails/?id={id}"),
             Self::Topic(path) => {
                 if !forum::is_topic_path(path) {

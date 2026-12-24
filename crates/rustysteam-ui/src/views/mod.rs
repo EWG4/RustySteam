@@ -2,9 +2,11 @@
 
 pub mod app_page;
 pub mod auth;
+pub mod community;
 pub mod dialogs;
 pub mod downloads;
 pub mod friends;
+pub mod groups;
 pub mod library;
 pub mod settings;
 pub mod store;
@@ -16,7 +18,7 @@ use crate::widgets;
 use eframe::egui::{Color32, Rect, Ui, pos2, vec2};
 use rustysteam_app::backend::WebPage;
 use rustysteam_store::{Artwork, NewsItem};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const PAYMENT_NOTE: &str = "Opens the official Steam website in your default browser. \
@@ -30,6 +32,25 @@ pub fn readable_path(path: &Path) -> String {
         Some(rest) if !rest.starts_with("UNC") => rest.to_owned(),
         _ => text,
     }
+}
+
+/// Where cloud saves of a game are copied to. The name says when, so that nothing is overwritten.
+pub fn backup_folder(game: &str) -> PathBuf {
+    let plain = |c: char| {
+        if c.is_alphanumeric() || " -_".contains(c) {
+            c
+        } else {
+            '_'
+        }
+    };
+    let name: String = game.chars().map(plain).collect();
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let folder = rustysteam_app::settings::data_dir().join("cloud-saves");
+    // A minute is precise enough, and keeps the text from changing all the time.
+    folder.join(format!("{} {}", name.trim(), now / 60))
 }
 
 /// `12 h 5 min`, or minutes only for short times.

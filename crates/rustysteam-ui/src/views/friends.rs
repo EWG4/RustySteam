@@ -1,4 +1,5 @@
 use super::format_age;
+use super::groups::GroupsView;
 use crate::images::Images;
 use crate::state::State;
 use crate::theme::{self, ACCENT_FILL, GOOD, IN_GAME, MUTED, RAISED, SURFACE, TEXT, WARNING};
@@ -34,6 +35,8 @@ pub const PERSONAS: [PersonaState; 5] = [
 pub struct FriendsView {
     drafts: HashMap<u64, String>,
     search: String,
+    in_groups: bool,
+    groups: GroupsView,
 }
 
 impl FriendsView {
@@ -41,6 +44,14 @@ impl FriendsView {
         ui.horizontal(|ui| {
             ui.heading("Friends");
             if state.is_signed_in() {
+                for (groups, label, hint) in [
+                    (false, "People", "One-to-one chats"),
+                    (true, "Groups", "Group chats"),
+                ] {
+                    if widgets::chip(ui, self.in_groups == groups, label, hint) {
+                        self.in_groups = groups;
+                    }
+                }
                 let online = state.friends.iter().filter(|f| f.state.is_online()).count();
                 ui.label(theme::muted(format!("{online} online")));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -58,6 +69,12 @@ impl FriendsView {
                     state.guest = false;
                 }
             });
+            return;
+        }
+        if self.in_groups {
+            // Nobody reads the open one-to-one chat meanwhile.
+            state.open_chat = None;
+            self.groups.show(ui, state, images);
             return;
         }
         egui::Panel::left("friends list")

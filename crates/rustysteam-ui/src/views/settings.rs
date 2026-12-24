@@ -169,6 +169,14 @@ fn downloads(ui: &mut Ui, state: &mut State) {
         });
     });
     ui.add_space(4.0);
+    let hint = "Downloads installers such as Visual C++ into the game's folder. They are only run \
+                when you ask for it.";
+    let label = "Also download shared components that games ask for";
+    let with_components = &mut state.settings.with_components;
+    state.settings_changed |= ui
+        .checkbox(with_components, label)
+        .on_hover_text(hint)
+        .changed();
     let hint = "Deletes downloaded covers and screenshots. They are fetched again when needed.";
     if ui
         .button("Clear picture cache")

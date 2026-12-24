@@ -290,9 +290,21 @@ pub fn open_steam_page(url: &str) -> Result<()> {
     result.map_err(LibraryError::Browser)
 }
 
+/// Shows one of Steam's web pages in the official client.
+pub fn open_page_in_steam(url: &str) -> Result<()> {
+    let result = if is_steam_page(url) {
+        open::that_detached(format!("steam://openurl/{url}"))
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
+    };
+    result.map_err(LibraryError::Browser)
+}
+
 fn is_steam_page(url: &str) -> bool {
     [
         "https://store.steampowered.com/",
+        "https://checkout.steampowered.com/",
+        "https://help.steampowered.com/",
         "https://steamcommunity.com/",
     ]
     .iter()

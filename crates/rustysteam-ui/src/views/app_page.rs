@@ -1,8 +1,9 @@
 //! Everything about one game: play, install, update, verify or buy it.
 
+use super::community::HubSection;
 use super::{format_age, format_bytes, format_playtime};
 use crate::images::{Images, app_artwork};
-use crate::state::{Remote, State, Tab};
+use crate::state::{Dialog, Remote, State, Tab};
 use crate::theme::{self, ACCENT_FILL, BAD, PLAY, RADIUS, RAISED, TEXT};
 use crate::widgets::{self, Icon};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Ui, pos2, vec2};
@@ -293,8 +294,17 @@ fn more(ui: &mut Ui, state: &mut State, app_id: u32, page: Option<&AppPage>) {
                 }
             }
             if ui.button("Open install folder").clicked() {
-                state.send(Command::OpenFolder(installed.path));
+                state.send(Command::OpenFolder(installed.path.clone()));
                 ui.close();
+            }
+            if installed.managed {
+                let hint = "Installers of Visual C++, DirectX and the like";
+                if ui.button("Components…").on_hover_text(hint).clicked() {
+                    state.dialog = Some(Dialog::Components { app_id });
+                    let folder = installed.path.clone();
+                    state.send(Command::FindInstallers { app_id, folder });
+                    ui.close();
+                }
             }
             if ui.button("Launch options…").clicked() {
                 state.edit_launch_options(app_id);
@@ -310,6 +320,23 @@ fn more(ui: &mut Ui, state: &mut State, app_id: u32, page: Option<&AppPage>) {
                 ui.close();
             }
         }
+        if state.owned_app(app_id).is_some() {
+            let versions = ui.add_enabled(!busy, egui::Button::new("Version and DLC…"));
+            if versions.clicked() {
+                let settings = &state.settings;
+                state.dialog = Some(Dialog::Versions {
+                    app_id,
+                    branch: settings.branches.get(&app_id).cloned(),
+                    without_dlc: settings
+                        .without_dlc
+                        .get(&app_id)
+                        .cloned()
+                        .unwrap_or_default(),
+                });
+                ui.close();
+            }
+            ui.menu_button("Collections", |ui| collections(ui, state, app_id));
+        }
         if managed {
             let uninstall = ui.add_enabled(!busy, egui::Button::new("Uninstall…"));
             if uninstall.clicked() {
@@ -320,23 +347,44 @@ fn more(ui: &mut Ui, state: &mut State, app_id: u32, page: Option<&AppPage>) {
         if managed || page.is_some() {
             ui.separator();
         }
-        for (label, web) in [
-            ("Store page", WebPage::App(app_id)),
-            ("Community hub", WebPage::Hub(app_id)),
-            ("Guides", WebPage::Guides(app_id)),
-            ("Discussions", WebPage::Discussions(app_id)),
-            ("Workshop", WebPage::Workshop(app_id)),
+        for (label, section) in [
+            ("Workshop", HubSection::Workshop),
+            ("Guides", HubSection::Guides),
+            ("Discussions", HubSection::Discussions),
+            ("Screenshots", HubSection::Screenshots),
         ] {
-            if ui
-                .button(label)
-                .on_hover_text(super::BROWSER_NOTE)
-                .clicked()
-            {
-                state.open_web(web);
+            if ui.button(label).clicked() {
+                state.show_hub(app_id, section);
                 ui.close();
             }
         }
+        let hint = super::BROWSER_NOTE;
+        if ui.button("Store page").on_hover_text(hint).clicked() {
+            state.open_web(WebPage::App(app_id));
+            ui.close();
+        }
     });
+}
+
+fn collections(ui: &mut Ui, state: &mut State, app_id: u32) {
+    ui.set_min_width(180.0);
+    for collection in &mut state.settings.collections {
+        let mut inside = collection.apps.contains(&app_id);
+        if ui.checkbox(&mut inside, &collection.name).changed() {
+            if inside {
+                collection.apps.insert(app_id);
+            } else {
+                collection.apps.remove(&app_id);
+            }
+            state.settings_changed = true;
+            state.library_revision += 1;
+        }
+    }
+    if ui.button("New collection…").clicked() {
+        let name = String::new();
+        state.dialog = Some(Dialog::NewCollection { app_id, name });
+        ui.close();
+    }
 }
 
 fn achievements(ui: &mut Ui, state: &State, images: &mut Images, app_id: u32) {

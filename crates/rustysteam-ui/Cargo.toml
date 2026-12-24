@@ -21,12 +21,14 @@ tracing.workspace = true
 rustysteam-app.workspace = true
 rustysteam-auth.workspace = true
 rustysteam-cdn.workspace = true
+rustysteam-community.workspace = true
 rustysteam-friends.workspace = true
 rustysteam-library.workspace = true
 rustysteam-store.workspace = true
 
 [target.'cfg(any(windows, target_os = "macos"))'.dependencies]
 tray-icon.workspace = true
+wry.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

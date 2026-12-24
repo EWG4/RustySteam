@@ -1,18 +1,24 @@
 //! Everything the views display, and how events change it.
 
+use crate::views::community::HubSection;
+use crate::web::{WebPanel, WebRequest};
 use anyhow::Result;
-use rustysteam_app::backend::{Browse, Command, DownloadStatus, DownloadUpdate, Event, WebPage};
+use rustysteam_app::backend::{
+    Action, Answer, Browse, Command, DownloadStatus, DownloadUpdate, Event, Query, WebPage,
+};
 use rustysteam_app::logging::LogBuffer;
-use rustysteam_app::settings::{HistoryEntry, Settings};
+use rustysteam_app::settings::{Collection, HistoryEntry, Settings};
 use rustysteam_app::storage::Storage;
 use rustysteam_auth::{AuthEvent, GuardPrompt};
 use rustysteam_friends::{ConnectionState, Conversation, Friend, FriendsEvent};
 use rustysteam_library::account::{AccountInfo, Achievement, Playtime, Progress};
+use rustysteam_library::components::Installer;
 use rustysteam_library::managed::{GameState, RemovalPlan};
 use rustysteam_library::{AppMetadata, Compatibility, LaunchOption, Library};
 use rustysteam_store::{AppPage, Listing, NewsItem, StoreItem, Storefront, Tag};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const MAX_NOTICES: usize = 4;
@@ -21,21 +27,25 @@ const MAX_SAMPLES: usize = 120;
 /// Recently played games whose announcements are fetched.
 const NEWS_APPS: usize = 6;
 const MAX_NEWS: usize = 200;
+/// Answers about the community that are kept.
+const MAX_ANSWERS: usize = 80;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
     #[default]
     Library,
     Store,
+    Community,
     Downloads,
     Friends,
     Settings,
 }
 
 impl Tab {
-    pub const ALL: [Self; 5] = [
+    pub const ALL: [Self; 6] = [
         Self::Library,
         Self::Store,
+        Self::Community,
         Self::Downloads,
         Self::Friends,
         Self::Settings,
@@ -45,6 +55,7 @@ impl Tab {
         match self {
             Self::Library => "Library",
             Self::Store => "Store",
+            Self::Community => "Community",
             Self::Downloads => "Downloads",
             Self::Friends => "Friends",
             Self::Settings => "Settings",
@@ -83,6 +94,7 @@ pub enum LoginStep {
 }
 
 /// Something fetched from the network.
+#[derive(Clone)]
 pub enum Remote<T> {
     Loading,
     Ready(T),
@@ -110,11 +122,27 @@ pub enum Dialog {
         include_extra: bool,
     },
     /// The game cannot simply be started.
-    NeedsSteam { app_id: u32 },
+    NeedsSteam {
+        app_id: u32,
+    },
     LaunchOptions {
         app_id: u32,
         program: String,
         arguments: String,
+    },
+    /// Which version and which DLC to install.
+    Versions {
+        app_id: u32,
+        branch: Option<String>,
+        without_dlc: BTreeSet<u32>,
+    },
+    /// Installers of shared components.
+    Components {
+        app_id: u32,
+    },
+    NewCollection {
+        app_id: u32,
+        name: String,
     },
 }
 
@@ -176,6 +204,13 @@ pub struct State {
     /// The app whose page is open.
     pub open_app: Option<u32>,
     pub go_to: Option<Tab>,
+    /// A page to be shown inside the window.
+    pub web: Option<WebRequest>,
+    pub answers: HashMap<Query, Remote<Rc<Answer>>>,
+    /// The game and section to open in the community.
+    pub hub: Option<(u32, HubSection)>,
+    /// Installers of shared components, by game.
+    pub installers: HashMap<u32, Vec<Installer>>,
     pub dialog: Option<Dialog>,
     /// Messages and when each was first shown.
     pub notices: VecDeque<(String, Option<f64>)>,
@@ -222,6 +257,10 @@ impl State {
             store_pages: HashMap::new(),
             open_app: None,
             go_to: None,
+            web: None,
+            answers: HashMap::new(),
+            hub: None,
+            installers: HashMap::new(),
             dialog: None,
             notices: VecDeque::new(),
             outbox: Vec::new(),
@@ -237,9 +276,83 @@ impl State {
         std::mem::take(&mut self.outbox)
     }
 
-    /// Opens one of Steam's pages in the user's browser.
+    /// Opens one of Steam's pages: inside the window, or in the user's browser if something can
+    /// be bought there.
     pub fn open_web(&mut self, page: WebPage) {
-        self.send(Command::OpenWeb(page));
+        if page.is_payment() || !WebPanel::SUPPORTED {
+            self.send(Command::OpenWeb(page));
+        } else {
+            self.send(Command::PrepareWeb(page));
+        }
+    }
+
+    /// The answer to a question about the community. It is asked if that has not happened yet.
+    pub fn ask(&mut self, query: &Query) -> Remote<Rc<Answer>> {
+        if let Some(answer) = self.answers.get(query) {
+            return answer.clone();
+        }
+        if query.is_public() || self.connection == ConnectionState::Online {
+            if self.answers.len() >= MAX_ANSWERS {
+                self.answers
+                    .retain(|_, answer| matches!(answer, Remote::Loading));
+            }
+            self.answers.insert(query.clone(), Remote::Loading);
+            self.send(Command::Community(query.clone()));
+        }
+        Remote::Loading
+    }
+
+    /// Asks again. What is known stays visible until the new answer is there.
+    pub fn ask_again(&mut self, query: &Query) {
+        if query.is_public() || self.connection == ConnectionState::Online {
+            self.send(Command::Community(query.clone()));
+        }
+    }
+
+    /// Copies the collections of the official client as soon as they are known.
+    pub fn import_collections(&mut self) {
+        self.answers.remove(&Query::Collections);
+        self.ask(&Query::Collections);
+        self.notice("Looking for your collections at Steam");
+    }
+
+    fn add_collections(&mut self, found: &[rustysteam_community::cloud::Collection]) {
+        for collection in found {
+            let own = &mut self.settings.collections;
+            match own.iter_mut().find(|known| known.name == collection.name) {
+                Some(known) => known.apps.extend(&collection.apps),
+                None => own.push(Collection {
+                    name: collection.name.clone(),
+                    apps: collection.apps.iter().copied().collect(),
+                }),
+            }
+        }
+        self.settings_changed = true;
+        self.library_revision += 1;
+        self.notice(match found.len() {
+            0 => "Steam knows no collections of yours".to_owned(),
+            count => format!("{count} collections copied from Steam"),
+        });
+    }
+
+    pub fn act(&mut self, action: Action) {
+        self.send(Command::CommunityAction(action));
+    }
+
+    /// Shows what the community has about a game.
+    pub fn show_hub(&mut self, app_id: u32, section: HubSection) {
+        self.hub = Some((app_id, section));
+        self.go_to = Some(Tab::Community);
+    }
+
+    pub fn unread_notifications(&self) -> usize {
+        match self.answers.get(&Query::Notifications) {
+            Some(Remote::Ready(answer)) => match answer.as_ref() {
+                Answer::Notifications(found) => found.unread as usize,
+                _ => 0,
+            },
+            _ => 0,
+        }
     }
 
     pub fn notice(&mut self, text: impl Into<String>) {
@@ -302,8 +415,19 @@ impl State {
 
     pub fn has_update(&self, app_id: u32) -> bool {
         let installed = self.storage.installed(app_id);
-        let current = self.owned_app(app_id).and_then(|app| app.build_id);
-        installed.is_some_and(|local| current.is_some_and(|build| build != local.game.build_id))
+        let Some((local, app)) = installed.zip(self.owned_app(app_id)) else {
+            return false;
+        };
+        let branch = self.settings.branches.get(&app_id);
+        let current = match branch {
+            Some(name) => {
+                let found = app.branches.iter().find(|branch| branch.name == *name);
+                found.map(|branch| branch.build_id)
+            }
+            None => app.build_id,
+        };
+        local.game.branch.as_ref() != branch
+            || current.is_some_and(|build| build != local.game.build_id)
     }
 
     pub fn active_download(&self, app_id: u32) -> Option<&DownloadUpdate> {
@@ -406,6 +530,14 @@ impl State {
             name: self.name_of(app_id),
             library,
             language: self.settings.language.clone(),
+            branch: self.settings.branches.get(&app_id).cloned(),
+            without_dlc: self
+                .settings
+                .without_dlc
+                .get(&app_id)
+                .cloned()
+                .unwrap_or_default(),
+            with_components: self.settings.with_components,
         });
         self.go_to = Some(Tab::Downloads);
     }
@@ -478,7 +610,9 @@ impl State {
             Event::SignedOut => self.forget_account(),
             Event::Connection(connection) => {
                 self.connection = connection;
-                if connection != ConnectionState::Online {
+                if connection == ConnectionState::Online {
+                    self.ask(&Query::Notifications);
+                } else {
                     // Messages may be missed until the next session.
                     self.history_loaded.clear();
                 }
@@ -594,6 +728,22 @@ impl State {
                 self.store_pages.insert(app_id, result.into());
             }
             Event::Notice(text) => self.notice(text),
+            Event::Community { query, result } => {
+                match &result {
+                    Ok(Answer::Collections(found)) => self.add_collections(found),
+                    Err(error) if query == Query::Collections => self.notice(error.clone()),
+                    _ => {}
+                }
+                self.answers.insert(query, result.map(Rc::new).into());
+            }
+            Event::Web { url, login } => self.web = Some(WebRequest { url, login }),
+            Event::Installers { app_id, installers } => {
+                if installers.is_empty() && matches!(self.dialog, Some(Dialog::Components { .. })) {
+                    self.dialog = None;
+                    self.notice("This game brings no additional components");
+                }
+                self.installers.insert(app_id, installers);
+            }
         }
     }
 
@@ -608,6 +758,8 @@ impl State {
         self.news.clear();
         self.news_requested.clear();
         self.wishlist = None;
+        self.answers.clear();
+        self.web = None;
         self.open_app = None;
         self.library_revision += 1;
         self.friends.clear();
@@ -864,6 +1016,58 @@ mod tests {
         let removed = Default::default();
         state.apply(Event::Uninstalled { app_id: 1, removed }, 0.0);
         assert_eq!(state.downloads.len(), 2);
+    }
+
+    #[test]
+    fn community_answers_are_asked_for_once() {
+        let mut state = state();
+        assert!(matches!(state.ask(&Query::Profile), Remote::Loading));
+        assert!(state.take_commands().is_empty(), "not connected");
+        state.apply(Event::Connection(ConnectionState::Online), 0.0);
+        state.take_commands();
+        state.ask(&Query::Profile);
+        state.ask(&Query::Profile);
+        assert_eq!(state.take_commands().len(), 1);
+        let result = Ok(Answer::Points(5));
+        let query = Query::Profile;
+        state.apply(Event::Community { query, result }, 0.0);
+        assert!(matches!(state.ask(&Query::Profile), Remote::Ready(_)));
+        state.apply(Event::SignedOut, 0.0);
+        assert!(state.answers.is_empty(), "personal answers are forgotten");
+    }
+
+    #[test]
+    fn collections_from_steam_are_merged() {
+        let mut state = state();
+        state.settings.collections = vec![Collection {
+            name: "Co-op".into(),
+            apps: [1].into(),
+        }];
+        let found = |name: &str| rustysteam_community::cloud::Collection {
+            name: name.into(),
+            apps: vec![2],
+        };
+        let result = Ok(Answer::Collections(vec![found("Co-op"), found("New")]));
+        let query = Query::Collections;
+        state.apply(Event::Community { query, result }, 0.0);
+        let sizes = state.settings.collections.iter();
+        let sizes: Vec<_> = sizes.map(|collection| collection.apps.len()).collect();
+        assert_eq!(sizes, [2, 1]);
+        assert!(state.settings_changed);
+    }
+
+    #[test]
+    fn payments_always_leave_the_window() {
+        let mut state = state();
+        for page in [WebPage::Cart, WebPage::Wallet, WebPage::App(1)] {
+            state.open_web(page);
+        }
+        let commands = state.take_commands();
+        assert!(
+            commands
+                .iter()
+                .all(|command| matches!(command, Command::OpenWeb(_)))
+        );
     }
 
     #[test]

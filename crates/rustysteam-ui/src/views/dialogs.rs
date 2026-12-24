@@ -5,7 +5,9 @@ use crate::state::{Dialog, State};
 use crate::theme::{self, ACCENT_FILL, BAD, WARNING};
 use eframe::egui::{self, Color32, Context, Id, Modal, RichText, Ui, vec2};
 use rustysteam_app::backend::Command;
+use rustysteam_app::settings::Collection;
 use rustysteam_library::Compatibility;
+use std::collections::BTreeSet;
 
 const WIDTH: f32 = 480.0;
 
@@ -30,6 +32,13 @@ pub fn show(context: &Context, state: &mut State) {
                     program,
                     arguments,
                 } => launch_options(ui, state, *app_id, program, arguments),
+                Dialog::Versions {
+                    app_id,
+                    branch,
+                    without_dlc,
+                } => versions(ui, state, *app_id, branch, without_dlc),
+                Dialog::Components { app_id } => components(ui, state, *app_id),
+                Dialog::NewCollection { app_id, name } => new_collection(ui, state, *app_id, name),
             }
         });
     // An answer may have opened another dialog.
@@ -96,7 +105,8 @@ fn install(
         ui,
         theme::muted(
             "The size is checked against the free space before anything is written. Extra \
-             components that some games expect, such as Visual C++ or DirectX, are not installed.",
+             components that some games expect, such as Visual C++, are downloaded with the game. You \
+             can run their installers later under More.",
         )
         .size(12.5),
     );
@@ -258,4 +268,147 @@ fn field<'a>(text: &'a mut String, hint: &str) -> egui::TextEdit<'a> {
         .hint_text(hint.to_owned())
         .margin(egui::Margin::symmetric(10, 8))
         .desired_width(f32::INFINITY)
+}
+
+fn versions(
+    ui: &mut Ui,
+    state: &mut State,
+    app_id: u32,
+    branch: &mut Option<String>,
+    without_dlc: &mut BTreeSet<u32>,
+) -> bool {
+    ui.label(theme::title("Version and DLC", 19.0));
+    ui.label(theme::muted(state.name_of(app_id)));
+    let Some(app) = state.owned_app(app_id).cloned() else {
+        text(ui, "Your account does not own this game.");
+        return !matches!(buttons(ui, "OK", ACCENT_FILL, true), Answer::Open);
+    };
+    egui::ScrollArea::vertical()
+        .max_height(360.0)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(theme::title("Version", 15.0));
+            ui.radio_value(branch, None, "Public version");
+            for entry in &app.branches {
+                let mut label = entry.name.clone();
+                if !entry.description.is_empty() {
+                    label += &format!(": {}", entry.description);
+                }
+                let choice = egui::RadioButton::new(branch.as_ref() == Some(&entry.name), label);
+                let response = ui.add_enabled(!entry.locked, choice);
+                let response =
+                    response.on_disabled_hover_text("Needs a password from the publisher");
+                if response.clicked() {
+                    *branch = Some(entry.name.clone());
+                }
+            }
+            if app.branches.is_empty() {
+                ui.label(theme::muted("There are no betas."));
+            }
+            ui.add_space(6.0);
+            ui.label(theme::title("DLC", 15.0));
+            let owned: Vec<_> = app
+                .dlc
+                .iter()
+                .filter(|id| state.owned_app(**id).is_some())
+                .copied()
+                .collect();
+            for id in &owned {
+                let mut wanted = !without_dlc.contains(id);
+                if ui.checkbox(&mut wanted, state.name_of(*id)).changed() {
+                    if wanted {
+                        without_dlc.remove(id);
+                    } else {
+                        without_dlc.insert(*id);
+                    }
+                }
+            }
+            if owned.is_empty() {
+                ui.label(theme::muted("You own no DLC with files of its own."));
+            }
+        });
+    let installed = state
+        .installed(app_id)
+        .is_some_and(|installed| installed.managed);
+    let action = if installed { "Save and update" } else { "Save" };
+    match buttons(ui, action, ACCENT_FILL, true) {
+        Answer::Open => false,
+        Answer::Cancel => true,
+        Answer::Confirm => {
+            match branch.take() {
+                Some(name) => state.settings.branches.insert(app_id, name),
+                None => state.settings.branches.remove(&app_id),
+            };
+            if without_dlc.is_empty() {
+                state.settings.without_dlc.remove(&app_id);
+            } else {
+                let chosen = std::mem::take(without_dlc);
+                state.settings.without_dlc.insert(app_id, chosen);
+            }
+            state.settings_changed = true;
+            state.library_revision += 1;
+            if installed {
+                state.download(app_id, None);
+            }
+            true
+        }
+    }
+}
+
+fn components(ui: &mut Ui, state: &mut State, app_id: u32) -> bool {
+    ui.label(theme::title("Additional components", 19.0));
+    ui.label(theme::muted(state.name_of(app_id)));
+    text(
+        ui,
+        "These installers came with the game. Run one if the game does not start or reports a \
+         missing file. Windows will ask for permission.",
+    );
+    let folder = state.installed(app_id).map(|installed| installed.path);
+    match (state.installers.get(&app_id).cloned(), folder) {
+        (Some(installers), Some(folder)) => {
+            for installer in installers {
+                ui.horizontal(|ui| {
+                    ui.label(&installer.name);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let hint = installer.program.display().to_string();
+                        if ui.button("Run").on_hover_text(hint).clicked() {
+                            state.send(Command::OpenInstaller {
+                                folder: folder.clone(),
+                                installer: installer.clone(),
+                            });
+                        }
+                    });
+                });
+            }
+        }
+        _ => {
+            ui.spinner();
+        }
+    }
+    ui.add_space(8.0);
+    ui.button("Close").clicked()
+}
+
+fn new_collection(ui: &mut Ui, state: &mut State, app_id: u32, name: &mut String) -> bool {
+    ui.label(theme::title("New collection", 19.0));
+    ui.add(field(name, "Name").char_limit(60));
+    let title = name.trim().to_owned();
+    let taken = state.settings.collections.iter();
+    let taken = taken.clone().any(|collection| collection.name == title);
+    if taken {
+        ui.colored_label(WARNING, "There is a collection with this name already.");
+    }
+    match buttons(ui, "Create", ACCENT_FILL, !title.is_empty() && !taken) {
+        Answer::Open => false,
+        Answer::Cancel => true,
+        Answer::Confirm => {
+            state.settings.collections.push(Collection {
+                name: title,
+                apps: [app_id].into(),
+            });
+            state.settings_changed = true;
+            state.library_revision += 1;
+            true
+        }
+    }
 }

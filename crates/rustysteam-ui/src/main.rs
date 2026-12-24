@@ -13,6 +13,7 @@ mod state;
 mod theme;
 mod tray;
 mod views;
+mod web;
 mod widgets;
 
 use anyhow::{Context, Result, bail};
@@ -25,7 +26,7 @@ const USAGE: &str = "\
 Usage: rustysteam [OPTIONS]
 
 Options:
-  --tab <library|store|downloads|friends|settings>  Tab to open first
+  --tab <library|store|community|downloads|friends|settings>  Tab to open first
   --app <id>                                        Open the page of a game
   --demo                                            Show sample data without signing in
   --log-json                                       Write log lines to stderr as JSON

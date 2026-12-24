@@ -164,6 +164,10 @@ pub enum Command {
     LoadListings(Vec<u32>),
     /// Opens one of Steam's web pages in the user's browser.
     OpenWeb(WebPage),
+    /// Opens an address that a page of Steam has led to in the user's browser.
+    OpenAddress(String),
+    /// Shows an address in the official client.
+    OpenInSteam(String),
     /// Prepares one of Steam's web pages for display inside the window.
     PrepareWeb(WebPage),
 }
@@ -600,6 +604,10 @@ impl Actor {
                     Some(url) => shop::open_page(url, self.ui.clone()),
                     None => self.ui.notice("Sign in to open this page").await,
                 }
+            }
+            Command::OpenAddress(url) => shop::open_page(url, self.ui.clone()),
+            Command::OpenInSteam(url) => {
+                self.in_background(move || launch::open_page_in_steam(&url));
             }
             Command::PrepareWeb(page) => self.prepare_web(&page).await,
             Command::Community(query) => {

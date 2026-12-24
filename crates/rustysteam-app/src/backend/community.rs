@@ -87,6 +87,16 @@ pub enum Query {
     Collections,
 }
 
+impl Query {
+    /// Whether everybody may ask this, also without an account.
+    pub fn is_public(&self) -> bool {
+        matches!(
+            self,
+            Self::Market { .. } | Self::Quote { .. } | Self::Topics { .. } | Self::Thread { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum Answer {
     Profile(Profile),
