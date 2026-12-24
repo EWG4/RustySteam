@@ -14,6 +14,7 @@ pub struct WebRequest {
 }
 
 /// The host and path of an encrypted address.
+#[cfg(any(windows, target_os = "macos", test))]
 fn parts(url: &str) -> Option<(String, &str)> {
     let rest = url.strip_prefix("https://")?;
     let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
@@ -23,6 +24,7 @@ fn parts(url: &str) -> Option<(String, &str)> {
 }
 
 /// Whether this is where something is paid.
+#[cfg(any(windows, target_os = "macos", test))]
 fn is_payment(url: &str) -> bool {
     let Some((host, path)) = parts(url) else {
         return false;
@@ -34,9 +36,11 @@ fn is_payment(url: &str) -> bool {
                 .any(|start| path.starts_with(start)))
 }
 
+#[cfg(any(windows, target_os = "macos", test))]
 const BLANK: &str = "about:blank";
 
 /// Encrypted pages only, and none for payments.
+#[cfg(any(windows, target_os = "macos", test))]
 fn may_show(url: &str) -> bool {
     url == BLANK || (parts(url).is_some() && !is_payment(url))
 }

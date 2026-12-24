@@ -8,8 +8,8 @@ use rustysteam_proto::raw::Fields;
 use rustysteam_proto::{CmSession, methods};
 use scraper::{Html, Selector};
 use serde::Deserialize;
-use std::fs;
 use std::path::{Component, Path, PathBuf};
+use tokio::fs;
 
 methods! {
     DownloadConfig = "CloudConfigStore.Download#1";
@@ -213,9 +213,9 @@ pub async fn download(
     };
     let files = files(web, login, app_id).await?;
     if let Some(parent) = folder.parent() {
-        fs::create_dir_all(parent).map_err(io(parent))?;
+        fs::create_dir_all(parent).await.map_err(io(parent))?;
     }
-    fs::create_dir(folder).map_err(io(folder))?;
+    fs::create_dir(folder).await.map_err(io(folder))?;
     let mut copied = 0;
     for file in files {
         let Some(relative) = local_path(&file.name) else {
@@ -225,9 +225,9 @@ pub async fn download(
         let data = web.get(&file.url, &[], MAX_FILE).await?;
         let path = folder.join(relative);
         if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(io(parent))?;
+            fs::create_dir_all(parent).await.map_err(io(parent))?;
         }
-        fs::write(&path, data).map_err(io(&path))?;
+        fs::write(&path, data).await.map_err(io(&path))?;
         copied += 1;
     }
     Ok(copied)
