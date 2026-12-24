@@ -4,6 +4,10 @@ use anyhow::Result;
 use eframe::egui;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(any(windows, target_os = "macos")),
+    expect(dead_code, reason = "there is no icon to click on")
+)]
 pub enum TrayEvent {
     Show,
     Quit,

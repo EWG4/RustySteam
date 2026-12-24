@@ -35,12 +35,33 @@
 | **Friends** | Presence, one-to-one chat with history, automatic reconnection |
 | **Steam detection** | Optional: also lists games the official client has installed (read-only) |
 
-**Planned or not covered yet:** Steam Cloud saves, in-game overlay, voice and group chat, Steam
-Families, screenshot manager, Steam collections, game betas, choosing DLC one by one, install scripts
-and shared redistributables (such as Visual C++ and DirectX), and languages other than English.
+## Roadmap
 
-**In your browser instead:** buying and cart, wallet, Community Market, inventory and trading, profile,
-badges, Points Shop, notifications, community hubs, guides, discussions and Workshop.
+**Native screens for the community.** In v0.1.0 these pages open in your default browser. The plan is to
+bring all of them into RustySteam as native egui screens, without embedding a browser:
+
+- [ ] Profile and badges
+- [ ] Inventory and trading
+- [ ] Community Market
+- [ ] Points Shop
+- [ ] Notifications
+- [ ] Community hubs, guides and discussions
+- [ ] Workshop
+
+**Buying stays on Steam's website.** Checkout, cart and wallet will always open in your browser, so
+RustySteam never handles payment details.
+
+**Also planned or not covered yet:**
+
+- [ ] Steam Cloud saves
+- [ ] In-game overlay
+- [ ] Voice and group chat
+- [ ] Steam Families
+- [ ] Screenshot manager
+- [ ] Steam collections
+- [ ] Game betas, and choosing DLC one by one
+- [ ] Install scripts and shared redistributables, such as Visual C++ and DirectX
+- [ ] Languages other than English
 
 ## Build and run
 
