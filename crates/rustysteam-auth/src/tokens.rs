@@ -4,14 +4,14 @@
 //! refresh tokens of desktop clients for this purpose: it refuses them with result code 63, and
 //! Steam then revokes the login altogether.
 
-use crate::error::Result;
+use crate::error::{AuthError, Result};
 use crate::session::StoredSession;
 use rustysteam_proto::messages::steammessages_auth_steamclient::{
     CAuthentication_AccessToken_GenerateForApp_Request as Request,
     CAuthentication_AccessToken_GenerateForApp_Response as Response, ETokenRenewalType,
 };
 use rustysteam_proto::{CmSession, ConnectionTrait, ProtoError};
-use secrecy::ExposeSecret;
+use secrecy::{ExposeSecret, SecretString};
 use std::time::{Duration, SystemTime};
 
 /// Steam's client tokens last for about 200 days. Renewal is attempted once fewer are left.
@@ -26,6 +26,20 @@ pub fn needs_renewal(session: &StoredSession, now: SystemTime) -> bool {
 /// Asks for a new refresh token. `None` means that the current one is to be kept.
 pub async fn renew(cm: &CmSession, session: &StoredSession) -> Result<Option<StoredSession>> {
     let renewal = ETokenRenewalType::k_ETokenRenewalType_Allow;
+    renewed(session, generate(cm, session, renewal).await?)
+}
+
+/// A short-lived token with which Steam's web pages recognize the account.
+pub async fn web_token(cm: &CmSession, session: &StoredSession) -> Result<SecretString> {
+    let renewal = ETokenRenewalType::k_ETokenRenewalType_None;
+    access_token(generate(cm, session, renewal).await?)
+}
+
+async fn generate(
+    cm: &CmSession,
+    session: &StoredSession,
+    renewal: ETokenRenewalType,
+) -> Result<Response> {
     let request = Request {
         refresh_token: Some(session.refresh_token().expose_secret().to_owned()),
         steamid: Some(session.steam_id()),
@@ -33,7 +47,7 @@ pub async fn renew(cm: &CmSession, session: &StoredSession) -> Result<Option<Sto
         ..Default::default()
     };
     let response = cm.connection().service_method(request).await;
-    renewed(session, response.map_err(ProtoError::from)?)
+    Ok(response.map_err(ProtoError::from)?)
 }
 
 fn renewed(session: &StoredSession, mut response: Response) -> Result<Option<StoredSession>> {
@@ -42,6 +56,14 @@ fn renewed(session: &StoredSession, mut response: Response) -> Result<Option<Sto
         return Ok(None);
     }
     StoredSession::new(session.account().to_owned(), token.into()).map(Some)
+}
+
+fn access_token(mut response: Response) -> Result<SecretString> {
+    let token = response.take_access_token();
+    if token.is_empty() {
+        return Err(AuthError::Response("no access token"));
+    }
+    Ok(token.into())
 }
 
 #[cfg(test)]
@@ -66,10 +88,13 @@ mod tests {
         let new = token("76561197960265729", 3_000_000_000, "client");
         let response = Response {
             refresh_token: Some(new.expose_secret().into()),
+            access_token: Some("abc".into()),
             ..Default::default()
         };
-        let stored = renewed(&session, response)?.unwrap();
+        let stored = renewed(&session, response.clone())?.unwrap();
         assert_eq!(stored.refresh_token().expose_secret(), new.expose_secret());
+        assert_eq!(access_token(response)?.expose_secret(), "abc");
+        assert!(access_token(Response::default()).is_err());
         Ok(())
     }
 }

@@ -19,6 +19,8 @@ pub mod redact;
 #[cfg(feature = "cm")]
 pub mod pics;
 #[cfg(feature = "cm")]
+pub mod raw;
+#[cfg(feature = "cm")]
 pub mod session;
 
 pub use error::{ProtoError, Result};

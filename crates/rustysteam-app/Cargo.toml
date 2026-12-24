@@ -19,6 +19,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 rustysteam-auth.workspace = true
 rustysteam-cdn.workspace = true
+rustysteam-community.workspace = true
 rustysteam-friends.workspace = true
 rustysteam-library.workspace = true
 rustysteam-proto.workspace = true

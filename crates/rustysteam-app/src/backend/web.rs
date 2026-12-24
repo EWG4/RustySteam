@@ -1,5 +1,7 @@
-//! Steam's own web pages for everything RustySteam does not do itself, above all purchases. They
-//! open in the user's web browser, without any login data.
+//! Steam's own web pages for everything RustySteam does not do itself. Those for payments open in
+//! the user's browser, without any login data; the others can be shown inside the window.
+
+use rustysteam_community::{forum, market};
 
 /// Pages that can be opened. Addresses are built here, never taken from outside.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -22,11 +24,53 @@ pub enum WebPage {
     Badges,
     Community,
     WorkshopHome,
+    MarketItem {
+        app_id: u32,
+        hash_name: String,
+    },
+    /// An item of the Points Shop.
+    Reward {
+        app_id: u32,
+        id: u32,
+    },
+    /// A published file.
+    File(u64),
+    /// A topic in the discussions, by its path.
+    Topic(String),
+    TradeOffers,
+    /// Group chat with voice.
+    Chat,
+    Family,
+    Cloud,
+    Screenshots,
     /// Where logins can be revoked.
     Devices,
 }
 
 impl WebPage {
+    /// A page that needs nothing but its name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "profile" => Self::Profile,
+            "badges" => Self::Badges,
+            "inventory" => Self::Inventory,
+            "trades" => Self::TradeOffers,
+            "market" => Self::Market,
+            "points" => Self::Points,
+            "notifications" => Self::Notifications,
+            "chat" => Self::Chat,
+            "family" => Self::Family,
+            "cloud" => Self::Cloud,
+            "community" => Self::Community,
+            _ => return None,
+        })
+    }
+
+    /// Whether money can be spent there. These always open in the user's own browser.
+    pub fn is_payment(&self) -> bool {
+        matches!(self, Self::App(_) | Self::Cart | Self::Wallet)
+    }
+
     /// `None` for pages of the account when nobody is signed in, and for foreign addresses.
     pub fn url(&self, steam_id: Option<u64>) -> Option<String> {
         const STORE: &str = "https://store.steampowered.com";
@@ -48,6 +92,22 @@ impl WebPage {
             Self::Points => format!("{STORE}/points/shop/"),
             Self::Wallet => format!("{STORE}/account/"),
             Self::Market => format!("{COMMUNITY}/market/"),
+            Self::MarketItem { app_id, hash_name } => {
+                format!("{COMMUNITY}/market/{}", market::path(*app_id, hash_name))
+            }
+            Self::Reward { app_id, id } => format!("{STORE}/points/shop/app/{app_id}/reward/{id}"),
+            Self::File(id) => format!("{COMMUNITY}/sharedfiles/filedetails/?id={id}"),
+            Self::Topic(path) => {
+                if !forum::is_topic_path(path) {
+                    return None;
+                }
+                format!("{COMMUNITY}{path}")
+            }
+            Self::Chat => format!("{COMMUNITY}/chat/"),
+            Self::Family => format!("{STORE}/account/familymanagement"),
+            Self::Cloud => format!("{STORE}/account/remotestorage"),
+            Self::TradeOffers => return own("tradeoffers/"),
+            Self::Screenshots => return own("screenshots/"),
             Self::Community => format!("{COMMUNITY}/"),
             Self::WorkshopHome => format!("{COMMUNITY}/workshop/"),
             Self::Devices => format!("{STORE}/account/authorizeddevices"),

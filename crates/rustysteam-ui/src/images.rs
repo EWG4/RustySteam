@@ -159,6 +159,26 @@ impl Images {
         }
     }
 
+    /// Paints the first of `candidates` that exists in full, centred in `rect`, on what is there.
+    pub fn paint_over(&mut self, ui: &Ui, rect: Rect, candidates: &[Artwork]) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        for artwork in candidates {
+            match self.get(artwork) {
+                Ok(Some(texture)) => {
+                    let size = texture.resolution_vec2();
+                    let scale = (rect.width() / size.x).min(rect.height() / size.y);
+                    let area = Rect::from_center_size(rect.center(), size * scale);
+                    egui::Image::from_texture(&texture).paint_at(ui, area);
+                    return;
+                }
+                Ok(None) => return,
+                Err(()) => {}
+            }
+        }
+    }
+
     /// Like [`Self::paint`], showing `preview` until `artwork` has been loaded.
     pub fn paint_preview(
         &mut self,

@@ -5,14 +5,15 @@
 
 use crate::error::{LibraryError, Result};
 use crate::launch::{LaunchOption, declares_vac, launch_options};
+use rustysteam_proto::kv::Object;
 use rustysteam_proto::{AppInfo, CmSession, Entitlements};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tracing::{debug, warn};
 
-const FORMAT_VERSION: u32 = 4;
+const FORMAT_VERSION: u32 = 5;
 /// Product info can be large, so it is reduced to [`AppMetadata`] in portions of this size.
 const BATCH: usize = 100;
 
@@ -74,6 +75,24 @@ pub struct AppMetadata {
     /// Current build of the public branch.
     #[serde(default)]
     pub build_id: Option<u32>,
+    /// Other builds that can be chosen.
+    #[serde(default)]
+    pub branches: Vec<Branch>,
+    /// DLC with files of its own.
+    #[serde(default)]
+    pub dlc: Vec<u32>,
+}
+
+/// A version of an app next to the public one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Branch {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    pub build_id: u32,
+    /// Only for people who know the password.
+    #[serde(default)]
+    pub locked: bool,
 }
 
 impl AppMetadata {
@@ -103,7 +122,9 @@ impl AppMetadata {
             logo: artwork("library_logo"),
             launch: launch_options(info, std::env::consts::OS, architecture()),
             uses_vac: declares_vac(info),
-            build_id: public_build(info),
+            build_id: build_of(info, PUBLIC),
+            branches: branches(info),
+            dlc: dlc(info),
         }
     }
 }
@@ -117,11 +138,37 @@ pub fn architecture() -> &'static str {
     }
 }
 
-/// The build of the public branch, which its manifests belong to.
-pub fn public_build(info: &AppInfo) -> Option<u32> {
+const PUBLIC: &str = "public";
+
+/// The current build of a branch.
+pub fn build_of(info: &AppInfo, branch: &str) -> Option<u32> {
     info.data
-        .path(&["depots", "branches", "public"])?
+        .path(&["depots", "branches", branch])?
         .parsed("buildid")
+}
+
+fn branches(info: &AppInfo) -> Vec<Branch> {
+    let Some(branches) = info.data.path(&["depots", "branches"]) else {
+        return Vec::new();
+    };
+    let branches = branches.iter().filter_map(|(name, value)| {
+        let entry = value.as_object()?;
+        Some(Branch {
+            name: name.to_owned(),
+            description: entry.text("description").unwrap_or_default().to_owned(),
+            build_id: entry.parsed("buildid")?,
+            locked: entry.text("pwdrequired") == Some("1"),
+        })
+    });
+    branches.filter(|branch| branch.name != PUBLIC).collect()
+}
+
+fn dlc(info: &AppInfo) -> Vec<u32> {
+    let depots = info.data.object("depots").into_iter();
+    let depots = depots.flat_map(Object::numbered);
+    let dlc = depots.filter_map(|(_, depot)| depot.as_object()?.parsed("dlcappid"));
+    let dlc: BTreeSet<u32> = dlc.collect();
+    dlc.into_iter().collect()
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -1,11 +1,13 @@
 //! The window: navigation, status bar, dialogs and what connects them to the backend.
 
+use crate::Place;
 use crate::demo;
 use crate::images::Images;
 use crate::state::{LoginStep, State, Tab};
 use crate::theme;
 use crate::tray::{Tray, TrayEvent};
 use crate::views::{self, format_bytes};
+use crate::web::{WebEvent, WebPanel};
 use crate::widgets;
 use anyhow::Result;
 use eframe::egui::{self, Align2, Margin, Sense, Vec2, ViewportCommand, vec2};
@@ -33,6 +35,9 @@ pub struct RustySteamApp {
     auth: views::auth::AuthView,
     library: views::library::LibraryView,
     store: views::store::StoreView,
+    community: views::community::CommunityView,
+    /// One of Steam's pages, while it is open.
+    web: Option<WebPanel>,
     app_page: views::app_page::AppPageView,
     friends: views::friends::FriendsView,
     settings: views::settings::SettingsView,
@@ -45,7 +50,7 @@ fn waker(context: &egui::Context) -> rustysteam_app::backend::Waker {
 }
 
 impl RustySteamApp {
-    pub fn new(context: &egui::Context, logs: LogBuffer, tab: Tab, demo: bool) -> Result<Self> {
+    pub fn new(context: &egui::Context, logs: LogBuffer, demo: bool) -> Result<Self> {
         theme::apply(context);
         let settings_path = settings::settings_path();
         let settings = if demo {
@@ -62,7 +67,7 @@ impl RustySteamApp {
             backend,
             state,
             images: Images::default(),
-            tab,
+            tab: Tab::default(),
             settings_path,
             demo,
             tray: Tray::new(context)
@@ -73,14 +78,31 @@ impl RustySteamApp {
             auth: Default::default(),
             library: Default::default(),
             store: Default::default(),
+            community: Default::default(),
+            web: None,
             app_page: Default::default(),
             friends: Default::default(),
             settings: Default::default(),
         })
     }
 
-    pub fn open_app(&mut self, app_id: u32) {
-        self.state.show_app(app_id);
+    /// Goes to a place that was named on the command line.
+    pub fn go(&mut self, place: Place) {
+        if let Some(tab) = place.tab {
+            self.open_tab(tab);
+        }
+        if let Some(section) = place.section {
+            self.open_tab(Tab::Community);
+            if !self.community.go(&mut self.state, &section, place.app) {
+                self.state
+                    .notice(format!("There is no section “{section}”"));
+            }
+        } else if let Some(app_id) = place.app {
+            self.state.show_app(app_id);
+        }
+        if let Some(page) = place.page {
+            self.state.open_web(page);
+        }
     }
 
     fn save_settings(&mut self) {
@@ -108,6 +130,7 @@ impl RustySteamApp {
     fn open_tab(&mut self, tab: Tab) {
         self.tab = tab;
         self.state.open_app = None;
+        self.web = None;
     }
 
     fn show_window(context: &egui::Context) {
@@ -126,6 +149,8 @@ impl RustySteamApp {
                 Some(_) => ViewportCommand::Visible(false),
                 None => ViewportCommand::Minimized(true),
             });
+            // Frees its memory.
+            self.web = None;
             self.state.open_chat = None;
         }
     }
@@ -155,13 +180,13 @@ impl RustySteamApp {
                         downloads.filter(|item| item.status.is_active()).count()
                     }
                     Tab::Friends => self.state.unread_messages(),
+                    Tab::Community => self.state.unread_notifications(),
                     _ => 0,
                 };
                 if widgets::tab(ui, tab.label(), self.tab == tab, count) {
                     self.open_tab(tab);
                 }
             }
-            steam_web(ui, &mut self.state);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.account(ui);
             });
@@ -289,7 +314,8 @@ impl RustySteamApp {
                 if self.state.is_signed_in() {
                     let friends = self.state.friends.iter();
                     let online = friends.filter(|friend| friend.state.is_online()).count();
-                    let text = theme::muted(format!("{online} friends online")).size(12.5);
+                    let noun = if online == 1 { "friend" } else { "friends" };
+                    let text = theme::muted(format!("{online} {noun} online")).size(12.5);
                     if ui
                         .add(egui::Label::new(text).sense(Sense::click()))
                         .clicked()
@@ -344,6 +370,45 @@ impl RustySteamApp {
         }
     }
 
+    /// Opens the page that was asked for, or hands it to the user's browser.
+    fn open_web(&mut self, context: &egui::Context, frame: &eframe::Frame) {
+        let Some(request) = self.state.web.take() else {
+            return;
+        };
+        let result = match &mut self.web {
+            Some(panel) => panel.navigate(&request),
+            None => {
+                let folder = settings::cache_dir().join("web");
+                WebPanel::open(frame, context, &folder, &request)
+                    .map(|panel| self.web = Some(panel))
+            }
+        };
+        if let Err(error) = result {
+            warn!(error = format!("{error:#}"), "could not show a page");
+            self.web = None;
+            self.state.send(Command::OpenAddress(request.url));
+        }
+    }
+
+    /// Returns the panel unless it was closed.
+    fn show_web(&mut self, ui: &mut egui::Ui, mut panel: WebPanel) -> Option<WebPanel> {
+        let event = panel.show(ui);
+        if self.state.dialog.is_some() {
+            panel.set_visible(false);
+        }
+        if let Some(address) = panel.take_payment() {
+            self.state.notice("Payments continue in your own browser");
+            self.state.send(Command::OpenAddress(address));
+        }
+        match event {
+            None => return Some(panel),
+            Some(WebEvent::Close) => {}
+            Some(WebEvent::Browser) => self.state.send(Command::OpenAddress(panel.url())),
+            Some(WebEvent::Steam) => self.state.send(Command::OpenInSteam(panel.url())),
+        }
+        None
+    }
+
     fn content(&mut self, ui: &mut egui::Ui) {
         let (state, images) = (&mut self.state, &mut self.images);
         let needs_account = matches!(self.tab, Tab::Library | Tab::Friends | Tab::Store);
@@ -355,41 +420,12 @@ impl RustySteamApp {
             (_, Tab::Library) => self.library.show(ui, state, images, &mut self.app_page),
             (Some(app_id), _) => self.app_page.show(ui, state, images, app_id),
             (None, Tab::Store) => self.store.show(ui, state, images),
+            (None, Tab::Community) => self.community.show(ui, state, images),
             (None, Tab::Downloads) => views::downloads::show(ui, state, images),
             (None, Tab::Friends) => self.friends.show(ui, state, images),
             (None, Tab::Settings) => self.settings.show(ui, state),
         }
     }
-}
-
-/// Everything that Steam only offers on its website.
-fn steam_web(ui: &mut egui::Ui, state: &mut State) {
-    ui.menu_button(theme::muted("Steam Web").size(14.5), |ui| {
-        ui.set_min_width(190.0);
-        let pages = [
-            ("Profile", WebPage::Profile, false),
-            ("Badges", WebPage::Badges, false),
-            ("Inventory and trading", WebPage::Inventory, false),
-            ("Notifications", WebPage::Notifications, false),
-            ("Community Market", WebPage::Market, true),
-            ("Wallet", WebPage::Wallet, true),
-            ("Cart", WebPage::Cart, true),
-            ("Points Shop", WebPage::Points, true),
-            ("Community", WebPage::Community, false),
-            ("Workshop", WebPage::WorkshopHome, false),
-        ];
-        for (label, page, money) in pages {
-            let note = if money {
-                views::PAYMENT_NOTE
-            } else {
-                views::BROWSER_NOTE
-            };
-            if ui.button(label).on_hover_text(note).clicked() {
-                state.open_web(page);
-                ui.close();
-            }
-        }
-    });
 }
 
 impl eframe::App for RustySteamApp {
@@ -416,14 +452,19 @@ impl eframe::App for RustySteamApp {
             }
             None => {}
         }
-        if crate::instance::was_asked_to_show() {
+        if let Some(request) = crate::instance::take_request() {
             Self::show_window(context);
+            if let Some(place) = crate::read_place(&request) {
+                self.go(place);
+            }
         }
         self.handle_closing(context);
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.apply_appearance(ui.ctx());
+        theme::update_fonts(ui.ctx());
+        self.open_web(ui.ctx(), frame);
         let bar = |vertical| {
             egui::Frame::new()
                 .fill(theme::SIDEBAR)
@@ -444,7 +485,10 @@ impl eframe::App for RustySteamApp {
             .inner_margin(Margin::symmetric(22, 18));
         egui::CentralPanel::default()
             .frame(frame)
-            .show(ui, |ui| self.content(ui));
+            .show(ui, |ui| match self.web.take() {
+                Some(panel) => self.web = self.show_web(ui, panel),
+                None => self.content(ui),
+            });
         views::dialogs::show(ui.ctx(), &mut self.state);
         self.notices(ui.ctx());
 

@@ -102,10 +102,12 @@ pub struct LibraryView {
     search: String,
     filter: Filter,
     order: Order,
+    /// Name of the collection that is shown.
+    collection: Option<String>,
     as_list: bool,
     entries: Vec<Entry>,
     /// The state from which `entries` was built.
-    built_for: Option<(u64, usize, String, Filter, Order)>,
+    built_for: Option<(u64, usize, String, Filter, Order, Option<String>)>,
 }
 
 impl LibraryView {
@@ -146,6 +148,7 @@ impl LibraryView {
                 }
             }
         });
+        self.collections(ui, state);
         ui.horizontal(|ui| {
             ui.label(theme::muted(format!("{} games", self.entries.len())).size(13.0));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -160,13 +163,54 @@ impl LibraryView {
             });
         });
         let entries = &self.entries;
+        // Has to be known before the visible rows are worked out.
+        ui.spacing_mut().item_spacing.y = 0.0;
         ScrollArea::vertical()
             .id_salt("game list")
             .auto_shrink(false)
             .show_rows(ui, ROW_HEIGHT, entries.len(), |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
                 for entry in &entries[range] {
                     row(ui, state, images, entry);
+                }
+            });
+    }
+
+    /// Lets the user pick a collection, or fetch those of the official client.
+    fn collections(&mut self, ui: &mut Ui, state: &mut State) {
+        let known = |name: &String| {
+            let mut collections = state.settings.collections.iter();
+            collections.any(|collection| collection.name == *name)
+        };
+        self.collection = self.collection.take().filter(known);
+        let shown = self.collection.as_deref().unwrap_or("All collections");
+        egui::ComboBox::from_id_salt("collection")
+            .selected_text(shown.to_owned())
+            .width(LIST_WIDTH - 24.0)
+            .show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.collection, None, "All collections");
+                for collection in &state.settings.collections {
+                    let label = format!("{} ({})", collection.name, collection.apps.len());
+                    let choice = Some(collection.name.clone());
+                    ui.selectable_value(&mut self.collection, choice, label);
+                }
+                if state.is_signed_in() {
+                    ui.separator();
+                    let hint = "Copies the collections you have made in the official client";
+                    if ui.button("Import from Steam").on_hover_text(hint).clicked() {
+                        state.import_collections();
+                        ui.close();
+                    }
+                }
+                if let Some(name) = self.collection.clone() {
+                    let hint = "The games stay where they are";
+                    let label = format!("Delete “{name}”");
+                    if ui.button(label).on_hover_text(hint).clicked() {
+                        let collections = &mut state.settings.collections;
+                        collections.retain(|collection| collection.name != name);
+                        state.settings_changed = true;
+                        self.collection = None;
+                        ui.close();
+                    }
                 }
             });
     }
@@ -202,7 +246,10 @@ impl LibraryView {
             .id_salt("overview")
             .auto_shrink(false)
             .show(ui, |ui| {
-                if self.search.trim().is_empty() && self.filter == Filter::All {
+                if self.search.trim().is_empty()
+                    && self.filter == Filter::All
+                    && self.collection.is_none()
+                {
                     self.continue_playing(ui, state, images);
                     news(ui, state, images);
                 }
@@ -295,14 +342,24 @@ impl LibraryView {
             search,
             self.filter,
             self.order,
+            self.collection.clone(),
         );
         if self.built_for.as_ref() == Some(&key) {
             return;
         }
         let mut entries = entries(state);
+        let collections = state.settings.collections.iter();
+        let collection = self.collection.as_ref();
+        let collection = collection.and_then(|name| {
+            let mut collections = collections.clone();
+            collections.find(|collection| collection.name == *name)
+        });
         entries.retain(|entry| {
             let favorite = state.settings.favorites.contains(&entry.app_id);
-            self.filter.admits(entry, favorite) && entry.name.to_lowercase().contains(&key.2)
+            let collected = collection.is_none_or(|found| found.apps.contains(&entry.app_id));
+            collected
+                && self.filter.admits(entry, favorite)
+                && entry.name.to_lowercase().contains(&key.2)
         });
         entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
         // Stable, so equal entries stay in alphabetical order.

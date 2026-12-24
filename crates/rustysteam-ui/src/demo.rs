@@ -2,10 +2,14 @@
 //! contain nothing personal. The store works for real; everything else is ignored.
 
 use crate::state::State;
-use rustysteam_app::backend::{Command, DownloadStatus, DownloadUpdate, Event};
-use rustysteam_app::settings::Settings;
+use rustysteam_app::backend::{Answer, Command, DownloadStatus, DownloadUpdate, Event, Query};
+use rustysteam_app::settings::{Collection, Settings};
 use rustysteam_app::storage::{LibraryInfo, LocalGame, Storage};
 use rustysteam_cdn::{Phase, Progress};
+use rustysteam_community::account::{
+    Badge, Family, Inventory, Item, Member, Notification, Notifications, Profile, SharedApp,
+};
+use rustysteam_community::cloud::CloudApp;
 use rustysteam_friends::{
     ChatMessage, ConnectionState, Friend, FriendsEvent, PersonaState, Relationship,
 };
@@ -51,7 +55,7 @@ pub fn is_allowed(command: &Command) -> bool {
             | Command::Browse(_)
             | Command::LoadNews(_)
             | Command::LoadListings(_)
-    )
+    ) || matches!(command, Command::Community(query) if query.is_public())
 }
 
 /// Whether an event may be shown: only answers to those commands.
@@ -65,7 +69,7 @@ pub fn is_welcome(event: &Event) -> bool {
             | Event::BrowseResults { .. }
             | Event::News(_)
             | Event::Listings(_)
-    )
+    ) || matches!(event, Event::Community { query, .. } if query.is_public())
 }
 
 fn app(id: u32, name: &str) -> Option<AppMetadata> {
@@ -106,6 +110,7 @@ fn storage() -> Storage {
                 description: String::new(),
             }],
             uses_vac: false,
+            branch: None,
         };
         let path = root.join("games").join(install_dir);
         let library = root.clone();
@@ -152,6 +157,108 @@ fn download(app_id: u32, name: &str, status: DownloadStatus, done: u64) -> Downl
             ..Progress::default()
         },
     }
+}
+
+/// What the community says about an account that does not exist.
+fn answers(now: u64) -> Vec<(Query, Answer)> {
+    let item = |asset_id, name: &str, kind: &str, color: &str| Item {
+        asset_id,
+        app_id: 440,
+        amount: 1,
+        name: name.into(),
+        kind: kind.into(),
+        color: color.into(),
+        tradable: true,
+        marketable: true,
+        market_name: name.into(),
+        ..Item::default()
+    };
+    let notification = |id, title: &str, text: &str, app_id, hours: u64| Notification {
+        id,
+        title: title.into(),
+        text: text.into(),
+        app_id: Some(app_id),
+        time: now - hours * 3600,
+        read: id > 2,
+    };
+    let member = |steam_id, role| Member {
+        steam_id,
+        role,
+        joined: now - 40_000_000,
+    };
+    vec![
+        (
+            Query::Profile,
+            Answer::Profile(Profile {
+                steam_id: 9,
+                name: "demo_user".into(),
+                level: 24,
+                created: now - 190_000_000,
+                public: true,
+                online: true,
+                badges: vec![Badge {
+                    app_id: 620,
+                    badge_id: 1,
+                    level: 3,
+                }],
+                ..Profile::default()
+            }),
+        ),
+        (
+            Query::Notifications,
+            Answer::Notifications(Notifications {
+                list: vec![
+                    notification(1, "On sale", "Now 40 % off", 588650, 2),
+                    notification(2, "New trade offer", "Alice sent you an offer", 440, 9),
+                    notification(3, "Update released", "A big one", 105600, 50),
+                ],
+                unread: 2,
+                friend_invites: 1,
+                ..Notifications::default()
+            }),
+        ),
+        (
+            Query::Inventory {
+                app_id: 753,
+                context: 6,
+                start: None,
+            },
+            Answer::Inventory(Inventory {
+                items: vec![
+                    item(1, "Ember Badge Card", "Trading Card", "9da1a9"),
+                    item(2, "Night Sky", "Profile Background", "9da1a9"),
+                    item(3, ":rocket:", "Emoticon", "9da1a9"),
+                ],
+                total: 3,
+                next: None,
+            }),
+        ),
+        (Query::Points, Answer::Points(12_400)),
+        (Query::TradeOffers, Answer::TradeOffers(Vec::new())),
+        (
+            Query::Family,
+            Answer::Family(Some(Family {
+                name: "The Demo Family".into(),
+                members: vec![member(9, "Adult"), member(1, "Adult"), member(2, "Child")],
+                free_spots: 3,
+                apps: vec![SharedApp {
+                    id: 294100,
+                    name: "RimWorld".into(),
+                    owners: vec![1],
+                    available: true,
+                }],
+            })),
+        ),
+        (
+            Query::CloudApps,
+            Answer::CloudApps(vec![CloudApp {
+                id: 413150,
+                name: "Stardew Valley".into(),
+                files: 6,
+                size: 3_200_000,
+            }]),
+        ),
+    ]
 }
 
 pub fn fill(state: &mut State) {
@@ -229,6 +336,15 @@ pub fn fill(state: &mut State) {
     for event in events {
         state.apply(event, 0.0);
     }
+    for (query, answer) in answers(now) {
+        let result = Ok(answer);
+        state.apply(Event::Community { query, result }, 0.0);
+    }
+    state.settings.collections = vec![Collection {
+        name: "Co-op nights".into(),
+        apps: [620, 322330, 548430].into(),
+    }];
+    state.take_commands();
 }
 
 #[cfg(test)]

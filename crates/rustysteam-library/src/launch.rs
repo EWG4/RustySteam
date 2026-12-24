@@ -167,7 +167,7 @@ fn has_steam_wrapper(path: &Path) -> bool {
 }
 
 /// Turns a path from a launch option into one below the install folder.
-fn relative(text: &str) -> Option<PathBuf> {
+pub(crate) fn relative(text: &str) -> Option<PathBuf> {
     let mut path = PathBuf::new();
     for part in text
         .split(['/', '\\'])
@@ -183,7 +183,7 @@ fn relative(text: &str) -> Option<PathBuf> {
 }
 
 /// Resolves `text` and checks that it stays in `root`, also through links.
-fn resolve(root: &Path, text: &str) -> io::Result<PathBuf> {
+pub(crate) fn resolve(root: &Path, text: &str) -> io::Result<PathBuf> {
     let outside = || {
         let message = "the program must be inside the game's folder";
         io::Error::new(io::ErrorKind::InvalidInput, message)
@@ -290,9 +290,21 @@ pub fn open_steam_page(url: &str) -> Result<()> {
     result.map_err(LibraryError::Browser)
 }
 
+/// Shows one of Steam's web pages in the official client.
+pub fn open_page_in_steam(url: &str) -> Result<()> {
+    let result = if is_steam_page(url) {
+        open::that_detached(format!("steam://openurl/{url}"))
+    } else {
+        Err(io::ErrorKind::InvalidInput.into())
+    };
+    result.map_err(LibraryError::Browser)
+}
+
 fn is_steam_page(url: &str) -> bool {
     [
         "https://store.steampowered.com/",
+        "https://checkout.steampowered.com/",
+        "https://help.steampowered.com/",
         "https://steamcommunity.com/",
     ]
     .iter()

@@ -7,7 +7,7 @@ Bug reports, ideas and pull requests are welcome. For larger changes, please ope
 - Circumventing DRM or anti-cheat software, or emulating Steamworks
 - Sharing, importing or exporting depot keys, or access to content without a license
 - Valve's binaries, SDK files, headers, icons or artwork
-- An embedded browser, or handling payment details
+- Handling payment details, or a browser that ships with the application
 
 ## Setting up
 

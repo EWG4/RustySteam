@@ -28,6 +28,7 @@ bypasses are not vulnerabilities. Problems in Steam itself belong to Valve.
 | Password | In memory until it has been encrypted for Steam, then wiped |
 | Refresh token | Credential store of the operating system, or memory only |
 | Steam Guard machine token | Credential store of the operating system, or memory only |
+| Token for Steam's website | In memory only, while it is used |
 | Depot keys | In memory only |
 
 To revoke a login, sign out in RustySteam and remove the device under *Steam Guard > Authorized

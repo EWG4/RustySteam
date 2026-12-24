@@ -11,6 +11,13 @@ use tracing::warn;
 
 const MAX_HISTORY: usize = 50;
 
+/// Games that belong together.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Collection {
+    pub name: String,
+    pub apps: BTreeSet<u32>,
+}
+
 /// A download that was completed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
@@ -42,6 +49,13 @@ pub struct Settings {
     /// Arguments the user has added.
     pub launch_options: BTreeMap<u32, String>,
     pub favorites: BTreeSet<u32>,
+    pub collections: Vec<Collection>,
+    /// Betas that are used instead of the public version.
+    pub branches: BTreeMap<u32, String>,
+    /// DLC that is not to be installed, by game.
+    pub without_dlc: BTreeMap<u32, BTreeSet<u32>>,
+    /// Fetch installers of shared components together with games.
+    pub with_components: bool,
     pub history: Vec<HistoryEntry>,
     /// Keep downloads and chat running after the window has been closed.
     pub run_in_background: bool,
@@ -63,6 +77,10 @@ impl Default for Settings {
             programs: BTreeMap::new(),
             launch_options: BTreeMap::new(),
             favorites: BTreeSet::new(),
+            collections: Vec::new(),
+            branches: BTreeMap::new(),
+            without_dlc: BTreeMap::new(),
+            with_components: true,
             history: Vec::new(),
             run_in_background: true,
             animations: true,

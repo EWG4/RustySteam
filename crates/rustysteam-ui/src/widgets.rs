@@ -268,6 +268,7 @@ pub fn highlight(ui: &Ui, response: &Response, rect: Rect) {
 
 /// One line of text, shortened with an ellipsis if necessary.
 pub fn text_line(ui: &Ui, at: Pos2, width: f32, text: &str, font: egui::FontId, color: Color32) {
+    theme::notice_script(text);
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width);
     let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
