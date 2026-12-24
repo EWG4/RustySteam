@@ -1,10 +1,12 @@
 //! Logged-on Connection Manager sessions.
 
 use crate::error::{ProtoError, Result};
+use crate::raw::{Call, Fields, Method};
 use futures_util::stream::{BoxStream, StreamExt};
 use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+use steam_vent::ServiceMethodRequest;
 use steam_vent::connection::UnAuthenticatedConnection;
 use steam_vent::{Connection, ConnectionTrait, NetworkError, ReadonlyConnection, ServerList};
 use steam_vent_proto::steammessages_clientserver::CMsgClientLicenseList;
@@ -173,6 +175,16 @@ impl CmSession {
     /// The underlying connection, for sending requests through [`ConnectionTrait`].
     pub fn connection(&self) -> &Connection {
         &self.connection
+    }
+
+    /// Sends a request to one of Steam's services and waits for the answer.
+    pub async fn call<R: ServiceMethodRequest>(&self, request: R) -> Result<R::Response> {
+        Ok(self.connection.service_method(request).await?)
+    }
+
+    /// Like [`Self::call`], for methods without message types.
+    pub async fn call_raw<M: Method>(&self, fields: Fields) -> Result<Fields> {
+        self.call(Call::<M>::new(fields)).await
     }
 
     pub fn steam_id(&self) -> u64 {

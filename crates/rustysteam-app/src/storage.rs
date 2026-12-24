@@ -133,6 +133,7 @@ mod tests {
             seconds_played: 0,
             launch: Vec::new(),
             uses_vac: false,
+            branch: None,
         };
         let local = LocalGame {
             game,

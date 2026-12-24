@@ -775,6 +775,7 @@ mod tests {
             seconds_played: 0,
             launch: launch.into_iter().collect(),
             uses_vac: false,
+            branch: None,
         };
         let mut storage = Storage::default();
         storage.libraries.push(LibraryInfo {

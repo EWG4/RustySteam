@@ -167,7 +167,7 @@ fn has_steam_wrapper(path: &Path) -> bool {
 }
 
 /// Turns a path from a launch option into one below the install folder.
-fn relative(text: &str) -> Option<PathBuf> {
+pub(crate) fn relative(text: &str) -> Option<PathBuf> {
     let mut path = PathBuf::new();
     for part in text
         .split(['/', '\\'])
@@ -183,7 +183,7 @@ fn relative(text: &str) -> Option<PathBuf> {
 }
 
 /// Resolves `text` and checks that it stays in `root`, also through links.
-fn resolve(root: &Path, text: &str) -> io::Result<PathBuf> {
+pub(crate) fn resolve(root: &Path, text: &str) -> io::Result<PathBuf> {
     let outside = || {
         let message = "the program must be inside the game's folder";
         io::Error::new(io::ErrorKind::InvalidInput, message)

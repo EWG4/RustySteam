@@ -3,11 +3,13 @@
 //! A single task, the [`Actor`], owns the state and processes [`Command`]s one after another.
 //! It never waits for the network itself: long operations are tasks that report back.
 
+mod community;
 mod downloads;
 mod play;
 mod shop;
 mod web;
 
+pub use community::{Action, Answer, Query};
 pub use downloads::{DownloadStatus, DownloadUpdate};
 pub use web::WebPage;
 
@@ -24,11 +26,13 @@ use rustysteam_auth::{
     WebApiTransport,
 };
 use rustysteam_cdn::{ContentClient, Platform};
+use rustysteam_community::WebClient;
 use rustysteam_friends::{
     ConnectionState, EndReason, FriendsCommand, FriendsEvent, PersonaState, SteamConnector,
     supervise,
 };
 use rustysteam_library::account::{self, AccountInfo, Achievement, Playtime, Progress};
+use rustysteam_library::components::{self, Installer};
 use rustysteam_library::launch::{self, Compatibility, LaunchOption};
 use rustysteam_library::managed::{RemovalPlan, Removed};
 use rustysteam_library::{AppMetadata, Libraries, Library, MetadataCache, find_steam_root};
@@ -99,7 +103,21 @@ pub enum Command {
         /// Root of a RustySteam library.
         library: PathBuf,
         language: String,
+        branch: Option<String>,
+        without_dlc: BTreeSet<u32>,
+        with_components: bool,
     },
+    /// Lists installers of shared components in a game's folder.
+    FindInstallers {
+        app_id: u32,
+        folder: PathBuf,
+    },
+    OpenInstaller {
+        folder: PathBuf,
+        installer: Installer,
+    },
+    Community(Query),
+    CommunityAction(Action),
     /// Works out what uninstalling would delete.
     PlanRemoval(u32),
     /// Deletes a managed game, and with `include_extra` also files added to its folder.
@@ -146,6 +164,8 @@ pub enum Command {
     LoadListings(Vec<u32>),
     /// Opens one of Steam's web pages in the user's browser.
     OpenWeb(WebPage),
+    /// Prepares one of Steam's web pages for display inside the window.
+    PrepareWeb(WebPage),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -174,6 +194,19 @@ pub enum Event {
         removed: Removed,
     },
     RemovalPlan(RemovalPlan),
+    Installers {
+        app_id: u32,
+        installers: Vec<Installer>,
+    },
+    Community {
+        query: Query,
+        result: Result<Answer, String>,
+    },
+    /// Show this address. With the token, the page recognizes the account.
+    Web {
+        url: String,
+        login: Option<(u64, SecretString)>,
+    },
     /// What installed games need in order to run.
     Compatibility(HashMap<u32, Compatibility>),
     /// A game was not started because the official client is closed or not signed in.
@@ -289,6 +322,7 @@ impl Backend {
         let actor = Actor {
             auth,
             store,
+            community: WebClient::new()?,
             vault: None,
             login: None,
             account: None,
@@ -395,6 +429,7 @@ struct AccountTask {
 struct Actor {
     auth: Authenticator<WebApiTransport>,
     store: StoreClient,
+    community: WebClient,
     /// `None` until the credential store has been opened.
     vault: Option<SessionVault>,
     login: Option<LoginTask>,
@@ -525,11 +560,17 @@ impl Actor {
                 name,
                 library,
                 language,
+                branch,
+                without_dlc,
+                with_components,
             } => self.downloads.start(DownloadRequest {
                 app_id,
                 name,
                 library,
                 platform: Platform::current(language),
+                branch,
+                without_dlc,
+                with_components,
             }),
             Command::Uninstall {
                 app_id,
@@ -559,6 +600,25 @@ impl Actor {
                     Some(url) => shop::open_page(url, self.ui.clone()),
                     None => self.ui.notice("Sign in to open this page").await,
                 }
+            }
+            Command::PrepareWeb(page) => self.prepare_web(&page).await,
+            Command::Community(query) => {
+                community::look_up(self.cm(), self.community.clone(), query, self.ui.clone());
+            }
+            Command::CommunityAction(action) => {
+                community::act(self.cm(), self.community.clone(), action, self.ui.clone());
+            }
+            Command::FindInstallers { app_id, folder } => {
+                let ui = self.ui.clone();
+                tokio::spawn(async move {
+                    let find = move || components::installers(&folder);
+                    if let Ok(installers) = spawn_blocking(find).await {
+                        ui.send(Event::Installers { app_id, installers }).await;
+                    }
+                });
+            }
+            Command::OpenInstaller { folder, installer } => {
+                self.in_background(move || components::open_installer(&folder, &installer));
             }
             Command::LoadCategories => shop::categories(self.store.clone(), self.ui.clone()),
             Command::Browse(query) => shop::browse(self.store.clone(), query, self.ui.clone()),
@@ -877,6 +937,34 @@ impl Actor {
                 }
                 Err(error) => error!(%error, "could not clear the cache"),
             }
+        });
+    }
+
+    /// The session, while there is a connection.
+    fn cm(&self) -> Option<CmSession> {
+        let account = self.account.as_ref()?;
+        account.session.borrow().clone()
+    }
+
+    /// Signs the account in to a page inside the window. The token comes over the connection to
+    /// Steam; the refresh token itself never leaves this program for that.
+    async fn prepare_web(&self, page: &WebPage) {
+        let steam_id = self.session.as_ref().map(StoredSession::steam_id);
+        let Some(url) = page.url(steam_id) else {
+            self.ui.notice("Sign in to open this page").await;
+            return;
+        };
+        let (stored, cm, ui) = (self.session.clone(), self.cm(), self.ui.clone());
+        tokio::spawn(async move {
+            let mut login = None;
+            if let (Some(stored), Some(cm)) = (stored, cm) {
+                match tokens::web_token(&cm, &stored).await {
+                    Ok(token) => login = Some((stored.steam_id(), token)),
+                    // The page still works, the user just has to sign in on it.
+                    Err(error) => warn!(%error, "could not sign in to Steam's web pages"),
+                }
+            }
+            ui.send(Event::Web { url, login }).await;
         });
     }
 

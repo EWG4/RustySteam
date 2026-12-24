@@ -7,6 +7,7 @@ members = [
     "crates/rustysteam-cdn",
     "crates/rustysteam-friends",
     "crates/rustysteam-store",
+    "crates/rustysteam-community",
     "crates/rustysteam-app",
     "crates/rustysteam-ui",
 ]
@@ -28,6 +29,7 @@ rustysteam-library = { path = "crates/rustysteam-library" }
 rustysteam-cdn = { path = "crates/rustysteam-cdn" }
 rustysteam-friends = { path = "crates/rustysteam-friends" }
 rustysteam-store = { path = "crates/rustysteam-store" }
+rustysteam-community = { path = "crates/rustysteam-community" }
 rustysteam-app = { path = "crates/rustysteam-app" }
 
 # Steam protocol
@@ -71,6 +73,7 @@ rand = "0.10.5"
 keyring = "4.2.0"
 directories = "6.0.0"
 fs4 = "1.1.1"
+scraper = { version = "0.29.0", default-features = false }
 open = "5.4.5"
 windows-registry = "0.101.0"
 

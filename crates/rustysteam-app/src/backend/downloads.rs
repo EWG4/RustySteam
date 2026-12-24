@@ -2,16 +2,16 @@
 
 use super::{Event, Installs, Internal, UiSender, lock, unix_time};
 use anyhow::{Context as _, Result, bail};
-use rustysteam_cdn::depots::PUBLIC_BRANCH;
+use rustysteam_cdn::depots::{DepotInfo, PUBLIC_BRANCH, shared};
 use rustysteam_cdn::{
     CdnError, ContentClient, Controls, DownloadJob, Manifest, Phase, Platform, Progress, download,
 };
 use rustysteam_library::InstalledDepot;
 use rustysteam_library::launch::{declares_vac, launch_options};
 use rustysteam_library::managed::{GameState, ManagedGame, TrackedFile};
-use rustysteam_library::metadata::public_build;
-use rustysteam_proto::{AppInfo, CmSession, Entitlements};
-use std::collections::{BTreeMap, HashMap};
+use rustysteam_library::metadata::build_of;
+use rustysteam_proto::{AppInfo, CmSession, Entitlements, ProtoError};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,6 +37,12 @@ pub struct DownloadRequest {
     /// Root of the RustySteam library to install into.
     pub library: PathBuf,
     pub platform: Platform,
+    /// A beta instead of the public branch.
+    pub branch: Option<String>,
+    /// DLC to leave out.
+    pub without_dlc: BTreeSet<u32>,
+    /// Also fetch installers of shared components, such as Visual C++.
+    pub with_components: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -312,6 +318,29 @@ impl Task {
         }
     }
 
+    /// The depots of components that the app shares with others.
+    async fn components(
+        &self,
+        app: &AppInfo,
+        context: &ContentContext,
+    ) -> Result<Vec<DepotInfo>, ProtoError> {
+        let wanted = shared(app);
+        let mut sources: Vec<_> = wanted.iter().map(|(source, _)| *source).collect();
+        sources.sort_unstable();
+        sources.dedup();
+        if sources.is_empty() {
+            return Ok(Vec::new());
+        }
+        let apps = context.session.app_info(&sources).await?;
+        let platform = &self.request.platform;
+        let found = apps
+            .iter()
+            .flat_map(|source| platform.select(source, &context.owned, PUBLIC_BRANCH));
+        Ok(found
+            .filter(|depot| wanted.contains(&(depot.source_app, depot.id)))
+            .collect())
+    }
+
     async fn download_app(&mut self) -> Result<PathBuf> {
         let app_id = self.request.app_id;
         let mut content = self.content.clone();
@@ -332,26 +361,37 @@ impl Task {
         let app = apps
             .first()
             .context("Steam has no information about this app")?;
-        let depots = self
-            .request
-            .platform
-            .select(app, &context.owned, PUBLIC_BRANCH);
+        let branch = self.request.branch.as_deref().unwrap_or(PUBLIC_BRANCH);
+        let mut depots = self.request.platform.select(app, &context.owned, branch);
+        let left_out = &self.request.without_dlc;
+        depots.retain(|depot| depot.dlc_app.is_none_or(|dlc| !left_out.contains(&dlc)));
         if depots.is_empty() {
             bail!("there is nothing to download for this system, or your account does not own it");
         }
         let install_dir = folder_name(app)
             .context("Steam does not say which folder this app belongs in")?
             .to_owned();
-        let build_id = public_build(app).context("Steam does not say which build this is")?;
+        let build_id = build_of(app, branch).context("Steam does not know this version")?;
+        if self.request.with_components {
+            // Games start without them more often than not, so this is no reason to fail.
+            match self
+                .unless_stopped(async { Ok(self.components(app, &context).await) })
+                .await?
+            {
+                Ok(components) => depots.extend(components),
+                Err(error) => warn!(app_id, %error, "could not look up shared components"),
+            }
+        }
 
         let mut contents = Vec::with_capacity(depots.len());
         for depot in &depots {
             let load = async {
                 let client = &context.client;
                 let manifest = client
-                    .manifest(app_id, depot.id, depot.manifest_id, PUBLIC_BRANCH)
+                    .manifest(depot.source_app, depot.id, depot.manifest_id, &depot.branch)
                     .await?;
-                Ok((manifest, client.depot_key(app_id, depot.id).await?))
+                let key = client.depot_key(depot.source_app, depot.id).await?;
+                Ok((manifest, key))
             };
             let (manifest, key) = self
                 .unless_stopped(load)
@@ -394,6 +434,7 @@ impl Task {
                 &self.request.platform.architecture,
             ),
             uses_vac: declares_vac(app),
+            branch: self.request.branch.clone(),
         };
         let files = tracked_files(contents.iter().map(|(manifest, _)| manifest.as_ref()));
         self.update.build_id = Some(build_id);
@@ -423,7 +464,7 @@ impl Task {
                 key,
                 target: target.clone(),
             };
-            let source = Arc::new(context.client.chunks(app_id, depot.id));
+            let source = Arc::new(context.client.chunks(depot.source_app, depot.id));
             let (progress, mut watcher) = watch::channel(Progress::default());
             let running = download(
                 job,
@@ -612,7 +653,7 @@ mod tests {
             "depots" { "branches" { "public" { "buildid" "77" } } } }"#;
         let app = AppInfo::from_buffer(5, 0, text).unwrap();
         assert_eq!(folder_name(&app), Some("Half-Life 2"));
-        assert_eq!(public_build(&app), Some(77));
+        assert_eq!(build_of(&app, PUBLIC_BRANCH), Some(77));
     }
 
     #[test]
@@ -697,6 +738,9 @@ mod tests {
             name: "Test".into(),
             library: root.clone(),
             platform: Platform::current("english"),
+            branch: None,
+            without_dlc: BTreeSet::new(),
+            with_components: false,
         };
         let mut finished = async || loop {
             if let Some(Event::Download(update)) = received.recv().await

@@ -216,6 +216,7 @@ struct Driver<S> {
     cancel: CancellationToken,
     /// Bounds CPU-heavy work, however many transfers are running.
     workers: Arc<Semaphore>,
+    worker_count: u32,
     tasks: JoinSet<Event>,
     tracker: ChunkTracker,
     chunks: Vec<ChunkWork>,
@@ -298,6 +299,7 @@ impl<S: ChunkSource> Driver<S> {
             storage: Arc::new(prepared.storage),
             cancel,
             workers: Arc::new(Semaphore::new(cores)),
+            worker_count: u32::try_from(cores).unwrap_or(1),
             tasks: JoinSet::new(),
             tracker: ChunkTracker::new(stored, MAX_ATTEMPTS),
             chunks,
@@ -339,7 +341,7 @@ impl<S: ChunkSource> Driver<S> {
             tokio::select! {
                 biased;
                 _ = cancel.cancelled() => {
-                    self.tasks.shutdown().await;
+                    self.shut_down().await;
                     return Err(CdnError::Cancelled);
                 }
                 changed = controls.changed(), if controls_open => {
@@ -350,13 +352,21 @@ impl<S: ChunkSource> Driver<S> {
                 Some(event) = self.tasks.join_next() => {
                     if let Err(error) = self.handle(event?) {
                         // Keeps everything stored so far for the next attempt.
-                        self.tasks.shutdown().await;
+                        self.shut_down().await;
                         return Err(error);
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    /// Ends all transfers. Files are still being written by then, because blocking work cannot be
+    /// interrupted; a later download must not start before that is over.
+    async fn shut_down(&mut self) {
+        self.tasks.shutdown().await;
+        // Every blocking worker holds a permit until it is done.
+        let _ = self.workers.acquire_many(self.worker_count).await;
     }
 
     fn fetch_chunk(&mut self, index: usize, bandwidth: u64) {

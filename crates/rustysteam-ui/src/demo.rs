@@ -106,6 +106,7 @@ fn storage() -> Storage {
                 description: String::new(),
             }],
             uses_vac: false,
+            branch: None,
         };
         let path = root.join("games").join(install_dir);
         let library = root.clone();

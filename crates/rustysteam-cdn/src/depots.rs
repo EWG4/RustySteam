@@ -8,7 +8,10 @@ pub const PUBLIC_BRANCH: &str = "public";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DepotInfo {
     pub id: u32,
-    /// Current manifest on the chosen branch.
+    /// The app that the depot is requested from. Differs for shared components.
+    pub source_app: u32,
+    /// The branch that the manifest belongs to.
+    pub branch: String,
     pub manifest_id: u64,
     /// Installed size according to Steam, 0 when unknown.
     pub size: u64,
@@ -20,12 +23,17 @@ pub struct DepotInfo {
 }
 
 impl DepotInfo {
-    fn parse(id: u32, depot: &Object, branch: &str) -> Option<Self> {
+    fn parse(app: u32, id: u32, depot: &Object, branch: &str) -> Option<Self> {
         // Depots shared from another app, such as redistributables, are not part of this one.
         if depot.get("depotfromapp").is_some() {
             return None;
         }
-        let entry = depot.object("manifests")?.get(branch)?;
+        // Depots that a branch does not change only have an entry for the public one.
+        let manifests = depot.object("manifests")?;
+        let (branch, entry) = match manifests.get(branch) {
+            Some(entry) => (branch, entry),
+            None => (PUBLIC_BRANCH, manifests.get(PUBLIC_BRANCH)?),
+        };
         let (manifest_id, size) = match entry {
             Value::Object(manifest) => (
                 manifest.parsed("gid")?,
@@ -41,6 +49,8 @@ impl DepotInfo {
         };
         Some(Self {
             id,
+            source_app: app,
+            branch: branch.to_owned(),
             manifest_id,
             size,
             platforms: config("oslist")
@@ -62,7 +72,17 @@ pub fn list(app: &AppInfo, branch: &str) -> Vec<DepotInfo> {
         .object("depots")
         .into_iter()
         .flat_map(Object::numbered)
-        .filter_map(|(id, value)| DepotInfo::parse(id, value.as_object()?, branch))
+        .filter_map(|(id, value)| DepotInfo::parse(app.id, id, value.as_object()?, branch))
+        .collect()
+}
+
+/// Components that an app takes from another one, such as Visual C++: app and depot.
+pub fn shared(app: &AppInfo) -> Vec<(u32, u32)> {
+    let depots = app.data.object("depots").into_iter();
+    depots
+        .flat_map(Object::numbered)
+        .filter_map(|(id, value)| Some((value.as_object()?.parsed("depotfromapp")?, id)))
+        .filter(|(source, _)| *source != app.id)
         .collect()
 }
 
@@ -152,7 +172,7 @@ mod tests {
     fn lists_depots_with_content() {
         assert_eq!(ids(&list(&app(), PUBLIC_BRANCH)), [11, 12, 13, 14, 15]);
         let beta = list(&app(), "beta");
-        assert_eq!((beta.len(), beta[0].manifest_id), (1, 112));
+        assert_eq!((beta.len(), beta[0].manifest_id), (5, 112));
     }
 
     #[test]
@@ -177,5 +197,21 @@ mod tests {
         );
         assert_eq!(select(platform("windows", "english"), &owned(&[14])), [14]);
         assert!(select(platform("windows", "english"), &Entitlements::default()).is_empty());
+    }
+
+    #[test]
+    fn branches_fall_back_to_the_public_one() {
+        let beta = list(&app(), "beta");
+        let find = |id| beta.iter().find(|depot| depot.id == id).unwrap();
+        assert_eq!(
+            (find(11).manifest_id, find(11).branch.as_str()),
+            (112, "beta")
+        );
+        assert_eq!(
+            (find(14).manifest_id, find(14).branch.as_str()),
+            (141, "public")
+        );
+        assert_eq!(find(14).source_app, 10);
+        assert_eq!(shared(&app()), [(228980, 16)]);
     }
 }

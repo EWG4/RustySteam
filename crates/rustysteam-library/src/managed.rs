@@ -88,6 +88,9 @@ pub struct ManagedGame {
     /// The publisher declares Valve Anti-Cheat.
     #[serde(default)]
     pub uses_vac: bool,
+    /// Name of the chosen beta, if any.
+    #[serde(default)]
+    pub branch: Option<String>,
 }
 
 /// A file that belongs to a game.
@@ -646,6 +649,7 @@ mod tests {
             seconds_played: 0,
             launch: Vec::new(),
             uses_vac: false,
+            branch: None,
         }
     }
 
