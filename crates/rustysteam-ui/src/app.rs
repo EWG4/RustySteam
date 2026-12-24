@@ -1,0 +1,465 @@
+//! The window: navigation, status bar, dialogs and what connects them to the backend.
+
+use crate::demo;
+use crate::images::Images;
+use crate::state::{LoginStep, State, Tab};
+use crate::theme;
+use crate::tray::{Tray, TrayEvent};
+use crate::views::{self, format_bytes};
+use crate::widgets;
+use anyhow::Result;
+use eframe::egui::{self, Align2, Margin, Sense, Vec2, ViewportCommand, vec2};
+use rustysteam_app::backend::{Backend, Command, DownloadStatus, WebPage};
+use rustysteam_app::logging::LogBuffer;
+use rustysteam_app::settings::{self, Settings};
+use rustysteam_friends::{ConnectionState, EndReason, PersonaState};
+use std::path::PathBuf;
+use std::time::Duration;
+use tracing::warn;
+
+const NOTICE_SECONDS: f64 = 9.0;
+
+pub struct RustySteamApp {
+    backend: Backend,
+    state: State,
+    images: Images,
+    tab: Tab,
+    settings_path: PathBuf,
+    /// Shows sample data and changes nothing.
+    demo: bool,
+    tray: Option<Tray>,
+    quitting: bool,
+    applied: Option<(f32, bool)>,
+    auth: views::auth::AuthView,
+    library: views::library::LibraryView,
+    store: views::store::StoreView,
+    app_page: views::app_page::AppPageView,
+    friends: views::friends::FriendsView,
+    settings: views::settings::SettingsView,
+}
+
+/// Redraws the window when the backend has news.
+fn waker(context: &egui::Context) -> rustysteam_app::backend::Waker {
+    let context = context.clone();
+    std::sync::Arc::new(move || context.request_repaint())
+}
+
+impl RustySteamApp {
+    pub fn new(context: &egui::Context, logs: LogBuffer, tab: Tab, demo: bool) -> Result<Self> {
+        theme::apply(context);
+        let settings_path = settings::settings_path();
+        let settings = if demo {
+            demo::settings()
+        } else {
+            Settings::load(&settings_path)
+        };
+        let backend = Backend::start(&settings, waker(context), !demo)?;
+        let mut state = State::new(settings, logs);
+        if demo {
+            demo::fill(&mut state);
+        }
+        Ok(Self {
+            backend,
+            state,
+            images: Images::default(),
+            tab,
+            settings_path,
+            demo,
+            tray: Tray::new(context)
+                .inspect_err(|error| warn!(error = format!("{error:#}"), "no tray icon"))
+                .ok(),
+            quitting: false,
+            applied: None,
+            auth: Default::default(),
+            library: Default::default(),
+            store: Default::default(),
+            app_page: Default::default(),
+            friends: Default::default(),
+            settings: Default::default(),
+        })
+    }
+
+    pub fn open_app(&mut self, app_id: u32) {
+        self.state.show_app(app_id);
+    }
+
+    fn save_settings(&mut self) {
+        if std::mem::take(&mut self.state.settings_changed)
+            && !self.demo
+            && let Err(error) = self.state.settings.save(&self.settings_path)
+        {
+            warn!(error = format!("{error:#}"), "could not save settings");
+            self.state.notice(format!("{error:#}"));
+        }
+    }
+
+    fn send_commands(&mut self) {
+        for command in self.state.take_commands() {
+            if self.demo && !demo::is_allowed(&command) {
+                continue;
+            }
+            if !self.backend.send(command) {
+                self.state
+                    .notice("The application is busy, please try again");
+            }
+        }
+    }
+
+    fn open_tab(&mut self, tab: Tab) {
+        self.tab = tab;
+        self.state.open_app = None;
+    }
+
+    fn show_window(context: &egui::Context) {
+        context.send_viewport_cmd(ViewportCommand::Visible(true));
+        context.send_viewport_cmd(ViewportCommand::Minimized(false));
+        context.send_viewport_cmd(ViewportCommand::Focus);
+    }
+
+    /// Hides the window instead of closing it, if that is wanted.
+    fn handle_closing(&mut self, context: &egui::Context) {
+        let closing = context.input(|input| input.viewport().close_requested());
+        if closing && !self.quitting && !self.demo && self.state.settings.run_in_background {
+            context.send_viewport_cmd(ViewportCommand::CancelClose);
+            // Without a tray icon, the window must stay reachable.
+            context.send_viewport_cmd(match self.tray {
+                Some(_) => ViewportCommand::Visible(false),
+                None => ViewportCommand::Minimized(true),
+            });
+            self.state.open_chat = None;
+        }
+    }
+
+    /// Size and animations, when they have been changed.
+    fn apply_appearance(&mut self, context: &egui::Context) {
+        let wanted = (self.state.settings.scale, self.state.settings.animations);
+        if self.applied != Some(wanted) {
+            self.applied = Some(wanted);
+            context.set_zoom_factor(wanted.0);
+            context.all_styles_mut(|style| {
+                style.animation_time = if wanted.1 { 0.12 } else { 0.0 };
+            });
+        }
+    }
+
+    fn navigation(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            let (mark, _) = ui.allocate_exact_size(Vec2::splat(28.0), Sense::hover());
+            widgets::logo(ui.painter(), mark);
+            ui.label(theme::title("RustySteam", 17.0));
+            ui.add_space(10.0);
+            for tab in Tab::ALL {
+                let count = match tab {
+                    Tab::Downloads => {
+                        let downloads = self.state.downloads.iter();
+                        downloads.filter(|item| item.status.is_active()).count()
+                    }
+                    Tab::Friends => self.state.unread_messages(),
+                    _ => 0,
+                };
+                if widgets::tab(ui, tab.label(), self.tab == tab, count) {
+                    self.open_tab(tab);
+                }
+            }
+            steam_web(ui, &mut self.state);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                self.account(ui);
+            });
+        });
+    }
+
+    fn account(&mut self, ui: &mut egui::Ui) {
+        let LoginStep::SignedIn { account } = &self.state.login else {
+            if self.state.guest && widgets::wide_button(ui, "Sign in", vec2(96.0, 34.0)).clicked() {
+                self.state.guest = false;
+            }
+            return;
+        };
+        let name = account.clone();
+        let persona = self.state.settings.persona();
+        let text = theme::title(&name, 14.0);
+        let menu = ui.menu_button(text, |ui| {
+            ui.set_min_width(190.0);
+            ui.label(theme::muted("Show me as"));
+            for choice in views::friends::PERSONAS {
+                if ui
+                    .selectable_label(persona == choice, choice.label())
+                    .clicked()
+                {
+                    self.state.settings.set_persona(choice);
+                    self.state.settings_changed = true;
+                    self.state.send(Command::SetPersona(choice));
+                    ui.close();
+                }
+            }
+            ui.separator();
+            if let Some(wallet) = self.state.account.wallet.clone()
+                && ui
+                    .button(format!("Wallet: {wallet}"))
+                    .on_hover_text(views::PAYMENT_NOTE)
+                    .clicked()
+            {
+                self.state.open_web(WebPage::Wallet);
+                ui.close();
+            }
+            if ui.button("Switch account").clicked() || ui.button("Sign out").clicked() {
+                self.state.send(Command::SignOut);
+                ui.close();
+            }
+        });
+        menu.response.on_hover_text("Account");
+        let (avatar, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+        widgets::initial(
+            ui.painter(),
+            avatar.center(),
+            15.0,
+            &name,
+            theme::ACCENT_FILL,
+        );
+        let dot = match persona {
+            PersonaState::Offline | PersonaState::Invisible => theme::MUTED,
+            PersonaState::Online => theme::GOOD,
+            _ => theme::WARNING,
+        };
+        let ring = egui::Stroke::new(2.0, theme::SIDEBAR);
+        ui.painter()
+            .circle(avatar.center() + Vec2::splat(11.0), 5.0, dot, ring);
+        ui.add_space(6.0);
+        self.connection(ui);
+    }
+
+    fn connection(&mut self, ui: &mut egui::Ui) {
+        let (color, text, can_retry) = match self.state.connection {
+            ConnectionState::Online => (theme::GOOD, "Connected".to_owned(), false),
+            ConnectionState::Connecting { .. } => (theme::WARNING, "Connecting…".to_owned(), false),
+            ConnectionState::Backoff { delay, .. } => {
+                let seconds = delay.as_secs().max(1);
+                (theme::WARNING, format!("Reconnecting in {seconds} s"), true)
+            }
+            ConnectionState::Ended(EndReason::Replaced) => {
+                (theme::BAD, "Signed in elsewhere".to_owned(), true)
+            }
+            ConnectionState::Ended(EndReason::Rejected) => {
+                (theme::BAD, "Login rejected".to_owned(), true)
+            }
+            ConnectionState::Offline => (theme::MUTED, "Offline".to_owned(), true),
+        };
+        if can_retry && ui.button("Reconnect").clicked() {
+            self.state.send(Command::Reconnect);
+        }
+        ui.label(egui::RichText::new(text).color(theme::MUTED).size(13.0));
+        let (dot, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
+        ui.painter().circle_filled(dot.center(), 4.5, color);
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_centered(|ui| {
+            let active = self.state.downloads.iter().find(|item| {
+                !matches!(item.status, DownloadStatus::Waiting) && item.status.is_active()
+            });
+            let waiting = self.state.downloads.iter();
+            let waiting = waiting
+                .filter(|item| item.status == DownloadStatus::Waiting)
+                .count();
+            match active {
+                Some(item) => {
+                    let progress = &item.progress;
+                    let (bar, response) = ui.allocate_exact_size(vec2(160.0, 6.0), Sense::click());
+                    ui.painter().rect_filled(bar, 3.0, theme::RAISED);
+                    let done = bar.with_max_x(bar.left() + bar.width() * progress.fraction());
+                    ui.painter().rect_filled(done, 3.0, theme::ACCENT);
+                    let mut text = format!("{}  {:.0} %", item.name, progress.fraction() * 100.0);
+                    if progress.speed > 0 {
+                        text += &format!("  ·  {}/s", format_bytes(progress.speed));
+                    }
+                    if waiting > 0 {
+                        text += &format!("  ·  {waiting} waiting");
+                    }
+                    let label =
+                        egui::Label::new(theme::muted(text).size(12.5)).sense(Sense::click());
+                    if ui.add(label).clicked() || response.clicked() {
+                        self.open_tab(Tab::Downloads);
+                    }
+                }
+                None => {
+                    ui.label(theme::muted("No active downloads").size(12.5));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if self.state.is_signed_in() {
+                    let friends = self.state.friends.iter();
+                    let online = friends.filter(|friend| friend.state.is_online()).count();
+                    let text = theme::muted(format!("{online} friends online")).size(12.5);
+                    if ui
+                        .add(egui::Label::new(text).sense(Sense::click()))
+                        .clicked()
+                    {
+                        self.open_tab(Tab::Friends);
+                    }
+                }
+                if self.demo {
+                    ui.label(
+                        egui::RichText::new("Sample data")
+                            .color(theme::WARNING)
+                            .size(12.5),
+                    );
+                }
+            });
+        });
+    }
+
+    fn notices(&mut self, context: &egui::Context) {
+        if self.state.notices.is_empty() {
+            return;
+        }
+        let now = context.input(|input| input.time);
+        for (_, since) in &mut self.state.notices {
+            since.get_or_insert(now);
+        }
+        self.state
+            .notices
+            .retain(|(_, since)| since.is_none_or(|since| now - since < NOTICE_SECONDS));
+        context.request_repaint_after(Duration::from_secs(1));
+        let mut dismissed = None;
+        egui::Area::new(egui::Id::unique("notices"))
+            .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -48.0))
+            .order(egui::Order::Tooltip)
+            .show(context, |ui| {
+                for (index, (text, _)) in self.state.notices.iter().enumerate() {
+                    let stroke = egui::Stroke::new(1.0, theme::ACCENT_FILL);
+                    let frame = theme::card().fill(theme::RAISED).stroke(stroke);
+                    frame.show(ui, |ui| {
+                        ui.set_max_width(380.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("OK").clicked() {
+                                dismissed = Some(index);
+                            }
+                            ui.add(egui::Label::new(text).wrap());
+                        });
+                    });
+                }
+            });
+        if let Some(index) = dismissed {
+            self.state.notices.remove(index);
+        }
+    }
+
+    fn content(&mut self, ui: &mut egui::Ui) {
+        let (state, images) = (&mut self.state, &mut self.images);
+        let needs_account = matches!(self.tab, Tab::Library | Tab::Friends | Tab::Store);
+        if !state.is_signed_in() && !state.guest && needs_account {
+            self.auth.show(ui, state);
+            return;
+        }
+        match (state.open_app, self.tab) {
+            (_, Tab::Library) => self.library.show(ui, state, images, &mut self.app_page),
+            (Some(app_id), _) => self.app_page.show(ui, state, images, app_id),
+            (None, Tab::Store) => self.store.show(ui, state, images),
+            (None, Tab::Downloads) => views::downloads::show(ui, state, images),
+            (None, Tab::Friends) => self.friends.show(ui, state, images),
+            (None, Tab::Settings) => self.settings.show(ui, state),
+        }
+    }
+}
+
+/// Everything that Steam only offers on its website.
+fn steam_web(ui: &mut egui::Ui, state: &mut State) {
+    ui.menu_button(theme::muted("Steam Web").size(14.5), |ui| {
+        ui.set_min_width(190.0);
+        let pages = [
+            ("Profile", WebPage::Profile, false),
+            ("Badges", WebPage::Badges, false),
+            ("Inventory and trading", WebPage::Inventory, false),
+            ("Notifications", WebPage::Notifications, false),
+            ("Community Market", WebPage::Market, true),
+            ("Wallet", WebPage::Wallet, true),
+            ("Cart", WebPage::Cart, true),
+            ("Points Shop", WebPage::Points, true),
+            ("Community", WebPage::Community, false),
+            ("Workshop", WebPage::WorkshopHome, false),
+        ];
+        for (label, page, money) in pages {
+            let note = if money {
+                views::PAYMENT_NOTE
+            } else {
+                views::BROWSER_NOTE
+            };
+            if ui.button(label).on_hover_text(note).clicked() {
+                state.open_web(page);
+                ui.close();
+            }
+        }
+    });
+}
+
+impl eframe::App for RustySteamApp {
+    /// Also called while the window is hidden, so the event queue cannot fill up.
+    fn logic(&mut self, context: &egui::Context, _: &mut eframe::Frame) {
+        let now = context.input(|input| input.time);
+        while let Ok(event) = self.backend.events.try_recv() {
+            if self.demo && !demo::is_welcome(&event) {
+                continue;
+            }
+            self.state.apply(event, now);
+        }
+        self.images.update(context, &mut self.backend);
+        self.send_commands();
+        self.save_settings();
+        let clicked = self.tray.as_ref().and_then(Tray::poll);
+        match clicked {
+            Some(TrayEvent::Show) => Self::show_window(context),
+            Some(TrayEvent::Quit) => {
+                self.quitting = true;
+                // A hidden window does not process being closed.
+                Self::show_window(context);
+                context.send_viewport_cmd(ViewportCommand::Close);
+            }
+            None => {}
+        }
+        if crate::instance::was_asked_to_show() {
+            Self::show_window(context);
+        }
+        self.handle_closing(context);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.apply_appearance(ui.ctx());
+        let bar = |vertical| {
+            egui::Frame::new()
+                .fill(theme::SIDEBAR)
+                .inner_margin(Margin::symmetric(18, vertical))
+        };
+        egui::Panel::top("navigation")
+            .exact_size(56.0)
+            .show_separator_line(false)
+            .frame(bar(8))
+            .show(ui, |ui| self.navigation(ui));
+        egui::Panel::bottom("status")
+            .exact_size(30.0)
+            .show_separator_line(false)
+            .frame(bar(4))
+            .show(ui, |ui| self.status_bar(ui));
+        let frame = egui::Frame::new()
+            .fill(theme::BACKGROUND)
+            .inner_margin(Margin::symmetric(22, 18));
+        egui::CentralPanel::default()
+            .frame(frame)
+            .show(ui, |ui| self.content(ui));
+        views::dialogs::show(ui.ctx(), &mut self.state);
+        self.notices(ui.ctx());
+
+        if let Some(tab) = self.state.go_to.take() {
+            self.open_tab(tab);
+        }
+        // An open chat only counts as read while it is visible.
+        if self.tab != Tab::Friends {
+            self.state.open_chat = None;
+        }
+        self.send_commands();
+        if !self.images.is_idle() {
+            // Requests are passed on at the start of the next frame.
+            ui.ctx().request_repaint();
+        }
+        self.save_settings();
+    }
+}

@@ -1,0 +1,320 @@
+use super::{BROWSER_NOTE, format_bytes, readable_path};
+use crate::state::{LoginStep, State};
+use crate::theme::{self, BAD, GOOD, WARNING};
+use eframe::egui::{self, Color32, RichText, ScrollArea, Ui};
+use rustysteam_app::backend::{Command, WebPage};
+use rustysteam_app::logging::LogLine;
+use rustysteam_friends::ConnectionState;
+use rustysteam_library::managed::LIBRARY_FOLDER;
+use std::fmt::Write as _;
+use std::path::PathBuf;
+use tracing::Level;
+
+/// Steam's names for content languages.
+const LANGUAGES: &[&str] = &[
+    "english",
+    "arabic",
+    "german",
+    "french",
+    "italian",
+    "spanish",
+    "latam",
+    "portuguese",
+    "brazilian",
+    "russian",
+    "polish",
+    "czech",
+    "ukrainian",
+    "turkish",
+    "japanese",
+    "koreana",
+    "schinese",
+    "tchinese",
+];
+
+#[derive(Default)]
+pub struct SettingsView {
+    new_folder: String,
+}
+
+/// Turns the list of games of the official client on or off.
+pub fn set_detection(state: &mut State, detect: bool) {
+    state.settings.detect_steam = detect;
+    state.settings_changed = true;
+    state.send(Command::DetectSteam(detect));
+}
+
+impl SettingsView {
+    pub fn show(&mut self, ui: &mut Ui, state: &mut State) {
+        ui.heading("Settings");
+        ui.add_space(6.0);
+        ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+            section(ui, "Library folders", |ui| self.libraries(ui, state));
+            section(ui, "Downloads", |ui| downloads(ui, state));
+            section(ui, "Interface and system", |ui| interface(ui, state));
+            section(ui, "Account and security", |ui| account(ui, state));
+            section(ui, "Diagnostics", |ui| diagnostics(ui, state));
+            ui.label(theme::muted(concat!(
+                "RustySteam ",
+                env!("CARGO_PKG_VERSION"),
+                ". Unofficial software, not affiliated with or endorsed by Valve Corporation."
+            )));
+        });
+    }
+
+    fn libraries(&mut self, ui: &mut Ui, state: &mut State) {
+        let suggested = state
+            .storage
+            .library_for(0, state.settings.default_library.as_deref());
+        let suggested = suggested.map(|library| library.root.clone());
+        let mut folders = state.settings.library_folders.clone();
+        let mut removed = None;
+        for library in state.storage.libraries.clone() {
+            ui.horizontal(|ui| {
+                let is_default = suggested.as_ref() == Some(&library.root);
+                let hint = "New games are installed here unless you choose another library";
+                let radio = ui.radio(is_default, readable_path(&library.root));
+                if radio.on_hover_text(hint).clicked() {
+                    state.settings.default_library = Some(library.root.clone());
+                    state.settings_changed = true;
+                }
+                ui.label(theme::muted(format!("{} free", format_bytes(library.free))));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let hint = "Only takes it off this list. No files are deleted.";
+                    let remove = ui.add_enabled(folders.len() > 1, egui::Button::new("Remove"));
+                    if remove.on_hover_text(hint).clicked() {
+                        removed = Some(library.root.clone());
+                    }
+                    if ui.button("Open").clicked() {
+                        state.send(Command::OpenFolder(library.root.clone()));
+                    }
+                });
+            });
+        }
+        if let Some(root) = removed {
+            folders.retain(|folder| *folder != root && folder.join(LIBRARY_FOLDER) != root);
+            set_folders(state, folders.clone());
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            let input = egui::TextEdit::singleline(&mut self.new_folder)
+                .hint_text(if cfg!(windows) {
+                    r"D:\Games"
+                } else {
+                    "/home/me/games"
+                })
+                .margin(egui::Margin::symmetric(10, 7))
+                .desired_width(360.0);
+            ui.add(input);
+            let folder = PathBuf::from(self.new_folder.trim());
+            let hint = format!("Creates a folder named {LIBRARY_FOLDER} in it");
+            let button = ui.add_enabled(folder.is_absolute(), egui::Button::new("Add library"));
+            if button.on_hover_text(hint).clicked() {
+                if folder.is_dir() {
+                    if !folders.contains(&folder) {
+                        folders.push(folder);
+                        set_folders(state, folders);
+                    }
+                    self.new_folder.clear();
+                } else {
+                    state.notice("This folder does not exist");
+                }
+            }
+        });
+        ui.add_space(6.0);
+        let mut detect = state.settings.detect_steam;
+        let hint = "Reads the official client's list of games. Nothing of it is ever changed.";
+        let label = "Also show games installed by the official Steam client";
+        if ui
+            .checkbox(&mut detect, label)
+            .on_hover_text(hint)
+            .changed()
+        {
+            set_detection(state, detect);
+        }
+    }
+}
+
+fn set_folders(state: &mut State, folders: Vec<PathBuf>) {
+    state.settings.library_folders.clone_from(&folders);
+    state.settings_changed = true;
+    state.send(Command::SetLibraryFolders(folders));
+}
+
+fn section(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui)) {
+    theme::card().inner_margin(20).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(theme::title(title, 18.0));
+        ui.add_space(4.0);
+        content(ui);
+    });
+    ui.add_space(8.0);
+}
+
+fn downloads(ui: &mut Ui, state: &mut State) {
+    ui.horizontal(|ui| {
+        ui.label("Game language");
+        egui::ComboBox::from_id_salt("language")
+            .selected_text(state.settings.language.as_str())
+            .show_ui(ui, |ui| {
+                for language in LANGUAGES {
+                    let choice = (*language).to_owned();
+                    state.settings_changed |= ui
+                        .selectable_value(&mut state.settings.language, choice, *language)
+                        .changed();
+                }
+            });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            super::downloads::limits(ui, state);
+        });
+    });
+    ui.add_space(4.0);
+    let hint = "Deletes downloaded covers and screenshots. They are fetched again when needed.";
+    if ui
+        .button("Clear picture cache")
+        .on_hover_text(hint)
+        .clicked()
+    {
+        state.send(Command::ClearCache);
+    }
+}
+
+fn interface(ui: &mut Ui, state: &mut State) {
+    let settings = &mut state.settings;
+    let background = if cfg!(target_os = "linux") {
+        "Minimize instead of quitting when the window is closed"
+    } else {
+        "Keep running in the tray when the window is closed"
+    };
+    let mut changed = ui
+        .checkbox(&mut settings.run_in_background, background)
+        .changed();
+    changed |= ui
+        .checkbox(&mut settings.animations, "Animations")
+        .changed();
+    ui.horizontal(|ui| {
+        ui.label("Size of the interface");
+        for scale in [0.85, 1.0, 1.15, 1.3, 1.5] {
+            let selected = (settings.scale - scale).abs() < 0.01;
+            let label = format!("{:.0} %", scale * 100.0);
+            if ui.selectable_label(selected, label).clicked() {
+                settings.scale = scale;
+                changed = true;
+            }
+        }
+    });
+    state.settings_changed |= changed;
+}
+
+fn account(ui: &mut Ui, state: &mut State) {
+    let LoginStep::SignedIn { account } = &state.login else {
+        ui.label(theme::muted("You are not signed in."));
+        if ui.button("Sign in").clicked() {
+            state.guest = false;
+            state.go_to = Some(crate::state::Tab::Library);
+        }
+        return;
+    };
+    let account = account.clone();
+    egui::Grid::new("session")
+        .num_columns(2)
+        .spacing([24.0, 6.0])
+        .show(ui, |ui| {
+            let mut fact = |label: &str, value: &str| {
+                ui.label(theme::muted(label));
+                ui.label(value);
+                ui.end_row();
+            };
+            fact("Account", &account);
+            let connection = match state.connection {
+                ConnectionState::Online => "Connected to Steam",
+                _ => "Not connected",
+            };
+            fact("Session", connection);
+            if let Some(country) = &state.account.country {
+                fact("Store country", country);
+            }
+            let storage = if state.remembers_login {
+                "Credential store of the operating system"
+            } else {
+                "Memory only"
+            };
+            fact("Login token", storage);
+        });
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        let hint = "Deletes the saved login token from this computer";
+        let label = "Clear saved session and sign out";
+        if ui.button(label).on_hover_text(hint).clicked() {
+            state.send(Command::SignOut);
+        }
+        let label = "Manage authorized devices";
+        if ui.button(label).on_hover_text(BROWSER_NOTE).clicked() {
+            state.open_web(WebPage::Devices);
+        }
+    });
+}
+
+fn diagnostics(ui: &mut Ui, state: &mut State) {
+    let lines = state.logs.snapshot();
+    ui.horizontal(|ui| {
+        let hint = "Tokens and passwords are removed. Check the text before you publish it.";
+        if ui.button("Copy diagnostics").on_hover_text(hint).clicked() {
+            ui.ctx().copy_text(report(state, &lines));
+            state.notice("Diagnostics copied");
+        }
+        ui.label(theme::muted("Credentials are never written to this log."));
+    });
+    log(ui, &lines);
+}
+
+/// System and log, without anything that identifies the account.
+fn report(state: &State, lines: &[LogLine]) -> String {
+    let mut text = format!(
+        "RustySteam {} on {} ({})\nLibraries: {}, managed games: {}, Steam detection: {}\n\n",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        state.storage.libraries.len(),
+        state.storage.games.len(),
+        state.settings.detect_steam,
+    );
+    for line in lines {
+        let (time, level, target) = (line.time, line.level, line.target);
+        // Writing to a string cannot fail.
+        let _ = writeln!(text, "{time:9.3} {level:5} {target}: {}", line.text);
+    }
+    text
+}
+
+fn log(ui: &mut Ui, lines: &[LogLine]) {
+    let height = ui.text_style_height(&egui::TextStyle::Monospace);
+    egui::Frame::new()
+        .fill(theme::SIDEBAR)
+        .corner_radius(8)
+        .inner_margin(10)
+        .show(ui, |ui| {
+            ScrollArea::both()
+                .id_salt("log")
+                .max_height(220.0)
+                .auto_shrink([false, true])
+                .stick_to_bottom(true)
+                .show_rows(ui, height, lines.len(), |ui, range| {
+                    for line in &lines[range] {
+                        let color = match line.level {
+                            Level::ERROR => BAD,
+                            Level::WARN => WARNING,
+                            Level::INFO => GOOD,
+                            _ => Color32::GRAY,
+                        };
+                        ui.horizontal(|ui| {
+                            ui.monospace(format!("{:9.3}", line.time));
+                            let level = RichText::new(format!("{:5}", line.level));
+                            ui.label(level.monospace().color(color));
+                            let text = format!("{}: {}", line.target, line.text);
+                            ui.add(egui::Label::new(RichText::new(text).monospace()).extend());
+                        });
+                    }
+                });
+        });
+}

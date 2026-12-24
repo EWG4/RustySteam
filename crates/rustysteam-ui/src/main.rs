@@ -1,0 +1,143 @@
+//! RustySteam, a desktop client for Steam.
+//!
+//! The window runs on the main thread and never blocks. Everything else happens on the
+//! `rustysteam-app` runtime; the two sides exchange commands and events over bounded channels.
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod demo;
+mod images;
+mod instance;
+mod state;
+mod theme;
+mod tray;
+mod views;
+mod widgets;
+
+use anyhow::{Context, Result, bail};
+use app::RustySteamApp;
+use eframe::egui;
+use instance::Instance;
+use state::Tab;
+
+const USAGE: &str = "\
+Usage: rustysteam [OPTIONS]
+
+Options:
+  --tab <library|store|downloads|friends|settings>  Tab to open first
+  --app <id>                                        Open the page of a game
+  --demo                                            Show sample data without signing in
+  --log-json                                       Write log lines to stderr as JSON
+  -h, --help                                       Show this text
+
+RUST_LOG sets the log filter, for example RUST_LOG=rustysteam_cdn=debug.";
+
+#[derive(Default)]
+struct Arguments {
+    tab: Tab,
+    log_json: bool,
+    demo: bool,
+    app: Option<u32>,
+}
+
+impl Arguments {
+    /// `None` means that help was requested.
+    fn parse(mut arguments: impl Iterator<Item = String>) -> Result<Option<Self>> {
+        let mut parsed = Self::default();
+        while let Some(argument) = arguments.next() {
+            match argument.as_str() {
+                "-h" | "--help" => return Ok(None),
+                "--app" => {
+                    let id = arguments.next().context("--app needs a value")?;
+                    parsed.app = Some(id.parse().context("the app ID must be a number")?);
+                }
+                "--demo" => parsed.demo = true,
+                "--log-json" => parsed.log_json = true,
+                "--tab" => {
+                    let name = arguments.next().context("--tab needs a value")?;
+                    parsed.tab = Tab::from_name(&name).context("unknown tab")?;
+                }
+                other => bail!("unknown option {other}\n\n{USAGE}"),
+            }
+        }
+        Ok(Some(parsed))
+    }
+}
+
+fn main() -> Result<()> {
+    let Some(arguments) = Arguments::parse(std::env::args().skip(1))? else {
+        println!("{USAGE}");
+        return Ok(());
+    };
+    let logs = rustysteam_app::logging::init(arguments.log_json);
+    let instance = if arguments.demo {
+        None
+    } else {
+        match Instance::acquire(&rustysteam_app::settings::data_dir())? {
+            Some(instance) => Some(instance),
+            // The running copy shows its window.
+            None => return Ok(()),
+        }
+    };
+    // Borrowed below: moving it into the closure would release the lock right after starting.
+    let instance = &instance;
+    let size = widgets::LOGO_SIZE as u32;
+    let icon = egui::IconData {
+        rgba: widgets::logo_pixels(),
+        width: size,
+        height: size,
+    };
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("RustySteam")
+            .with_icon(icon)
+            .with_inner_size([1280.0, 820.0])
+            .with_min_inner_size([940.0, 600.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "rustysteam",
+        options,
+        Box::new(move |context| {
+            if let Some(instance) = instance {
+                let window = context.egui_ctx.clone();
+                instance.watch(move || window.request_repaint());
+            }
+            let mut app =
+                RustySteamApp::new(&context.egui_ctx, logs, arguments.tab, arguments.demo)?;
+            if let Some(app_id) = arguments.app {
+                app.open_app(app_id);
+            }
+            Ok(Box::new(app))
+        }),
+    )
+    .map_err(|error| anyhow::anyhow!("could not open the window: {error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(arguments: &[&str]) -> Result<Option<Arguments>> {
+        Arguments::parse(arguments.iter().map(|argument| argument.to_string()))
+    }
+
+    #[test]
+    fn arguments_are_parsed() -> Result<()> {
+        let parsed =
+            parse(&["--tab", "downloads", "--log-json", "--demo", "--app", "620"])?.unwrap();
+        assert!(parsed.tab == Tab::Downloads && parsed.log_json && parsed.demo);
+        assert_eq!(parsed.app, Some(620));
+        assert!(parse(&["--help"])?.is_none());
+        for bad in [
+            &["--tab"][..],
+            &["--tab", "x"],
+            &["--password"],
+            &["--app", "x"],
+        ] {
+            assert!(parse(bad).is_err());
+        }
+        Ok(())
+    }
+}

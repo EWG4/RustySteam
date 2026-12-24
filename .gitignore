@@ -1,0 +1,51 @@
+# Build output
+target/
+
+# Secrets and sessions
+.env*
+!.env.example
+*.pem
+*.key
+*.p12
+secrets/
+/session*
+/token*
+*.token
+steamLoginSecure*
+*.maFile
+
+# Local data, logs and databases
+*.log
+*.sqlite*
+*.db
+*.db-*
+/cache/
+/data/
+/download/
+/rustysteam-data/
+rustysteam-settings.json
+rustysteam_library.json*
+RustySteamLibrary/
+.rustysteam/
+
+# Binaries, above all Valve's, must never be committed
+*.dll
+*.so
+*.dylib
+*.exe
+*.pdb
+steam_api*
+libsteam_api*
+steamclient*
+
+# Editors, agents and operating systems
+.idea/
+.vscode/
+.claude/
+.cursor/
+*.swp
+.DS_Store
+Thumbs.db
+
+# Paths of one machine
+/.cargo/

@@ -1,0 +1,80 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  LINUX_PACKAGES: pkg-config libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+
+jobs:
+  format:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: cargo +stable fmt --all --check
+
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      # Tests that need the credential store of the system are marked #[ignore].
+      - run: cargo test --workspace --locked
+
+  # The protocol crate must also build without a live connection.
+  features:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p rustysteam-proto --no-default-features --all-targets --locked -- -D warnings
+
+  # Programs to download from the summary page of the run.
+  release:
+    needs: [format, check, features]
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, name: linux-x86_64, file: rustysteam }
+          - { os: windows-latest, name: windows-x86_64, file: rustysteam.exe }
+          - { os: macos-latest, name: macos-aarch64, file: rustysteam }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal
+      - run: rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y $LINUX_PACKAGES
+      - run: cargo build --release --locked -p rustysteam-ui
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rustysteam-${{ matrix.name }}
+          path: |
+            target/release/${{ matrix.file }}
+            LICENSE
+            README.md
+          if-no-files-found: error

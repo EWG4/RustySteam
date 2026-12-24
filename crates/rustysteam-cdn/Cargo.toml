@@ -1,0 +1,36 @@
+[package]
+name = "rustysteam-cdn"
+description = "SteamPipe content client: manifests, chunks, resume and verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[dependencies]
+aes.workspace = true
+base64.workspace = true
+bytes.workspace = true
+cbc.workspace = true
+crc32fast.workspace = true
+lzma-rs.workspace = true
+rand.workspace = true
+reqwest.workspace = true
+sha1.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+rustysteam-proto = { workspace = true, features = ["cm"] }
+zeroize.workspace = true
+zip.workspace = true
+zstd.workspace = true
+
+[dev-dependencies]
+anyhow.workspace = true
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

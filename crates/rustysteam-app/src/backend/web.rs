@@ -1,0 +1,85 @@
+//! Steam's own web pages for everything RustySteam does not do itself, above all purchases. They
+//! open in the user's web browser, without any login data.
+
+/// Pages that can be opened. Addresses are built here, never taken from outside.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WebPage {
+    /// Store page of an app, where it can be bought.
+    App(u32),
+    Hub(u32),
+    Guides(u32),
+    Discussions(u32),
+    Workshop(u32),
+    /// An announcement, by the address that came with it.
+    News(String),
+    Cart,
+    Points,
+    Wallet,
+    Market,
+    Notifications,
+    Profile,
+    Inventory,
+    Badges,
+    Community,
+    WorkshopHome,
+    /// Where logins can be revoked.
+    Devices,
+}
+
+impl WebPage {
+    /// `None` for pages of the account when nobody is signed in, and for foreign addresses.
+    pub fn url(&self, steam_id: Option<u64>) -> Option<String> {
+        const STORE: &str = "https://store.steampowered.com";
+        const COMMUNITY: &str = "https://steamcommunity.com";
+        let own = |path: &str| Some(format!("{COMMUNITY}/profiles/{}/{path}", steam_id?));
+        Some(match self {
+            Self::App(id) => format!("{STORE}/app/{id}/"),
+            Self::Hub(id) => format!("{COMMUNITY}/app/{id}"),
+            Self::Guides(id) => format!("{COMMUNITY}/app/{id}/guides/"),
+            Self::Discussions(id) => format!("{COMMUNITY}/app/{id}/discussions/"),
+            Self::Workshop(id) => format!("{COMMUNITY}/app/{id}/workshop/"),
+            Self::News(url) => {
+                if !url.starts_with("https://store.steampowered.com/news/") {
+                    return None;
+                }
+                url.clone()
+            }
+            Self::Cart => format!("{STORE}/cart/"),
+            Self::Points => format!("{STORE}/points/shop/"),
+            Self::Wallet => format!("{STORE}/account/"),
+            Self::Market => format!("{COMMUNITY}/market/"),
+            Self::Community => format!("{COMMUNITY}/"),
+            Self::WorkshopHome => format!("{COMMUNITY}/workshop/"),
+            Self::Devices => format!("{STORE}/account/authorizeddevices"),
+            Self::Notifications => return own("notifications/"),
+            Self::Profile => return own(""),
+            Self::Inventory => return own("inventory/"),
+            Self::Badges => return own("badges/"),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn addresses_stay_on_steam() {
+        let url = |page: WebPage| page.url(Some(7));
+        assert_eq!(
+            url(WebPage::App(620)).as_deref(),
+            Some("https://store.steampowered.com/app/620/")
+        );
+        assert_eq!(
+            url(WebPage::Inventory).as_deref(),
+            Some("https://steamcommunity.com/profiles/7/inventory/")
+        );
+        assert_eq!(WebPage::Inventory.url(None), None);
+        for address in [
+            "https://evil.example/",
+            "https://store.steampowered.com.evil.example/news/",
+        ] {
+            assert_eq!(url(WebPage::News(address.into())), None);
+        }
+    }
+}

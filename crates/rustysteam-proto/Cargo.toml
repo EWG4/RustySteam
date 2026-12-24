@@ -1,0 +1,35 @@
+[package]
+name = "rustysteam-proto"
+description = "Steam CM protocol types, framing helpers and session plumbing for rustysteam"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+publish.workspace = true
+
+[features]
+default = ["cm"]
+# Live Connection Manager sessions through steam-vent. Without it the crate only
+# offers message types, KeyValues parsing, framing and redaction.
+cm = ["dep:steam-vent", "dep:tokio", "dep:futures-util", "dep:tracing"]
+
+[dependencies]
+base64.workspace = true
+futures-util = { workspace = true, optional = true }
+steam-vent = { workspace = true, optional = true }
+steam-vent-proto.workspace = true
+steamid-ng.workspace = true
+thiserror.workspace = true
+tokio = { workspace = true, optional = true }
+tracing = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[[example]]
+name = "anonymous"
+required-features = ["cm"]
+
+[lints]
+workspace = true
