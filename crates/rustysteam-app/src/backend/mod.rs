@@ -50,7 +50,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 
 const KEYRING_SERVICE: &str = "rustysteam";
 const LICENSE_SETTLE: Duration = Duration::from_secs(2);
@@ -1203,6 +1203,9 @@ async fn load_account(
 ) -> Result<()> {
     let owned = Arc::new(session.entitlements().await?);
     let client = ContentClient::connect(session.clone(), Arc::clone(&owned)).await?;
+    /// Steamworks Common Redistributables: Visual C++, DirectX and so on.
+    const COMPONENTS: u32 = 228980;
+    debug!(licensed = owned.owns_app(COMPONENTS), "shared components");
     // Downloads can start now, they do not depend on the metadata.
     content.send_replace(Some(ContentContext {
         session: session.clone(),

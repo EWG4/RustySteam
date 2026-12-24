@@ -34,9 +34,11 @@ fn is_payment(url: &str) -> bool {
                 .any(|start| path.starts_with(start)))
 }
 
+const BLANK: &str = "about:blank";
+
 /// Encrypted pages only, and none for payments.
 fn may_show(url: &str) -> bool {
-    url == "about:blank" || (parts(url).is_some() && !is_payment(url))
+    url == BLANK || (parts(url).is_some() && !is_payment(url))
 }
 
 /// What the toolbar of a page was used for.
@@ -54,7 +56,7 @@ pub use native::WebPanel;
 
 #[cfg(any(windows, target_os = "macos"))]
 mod native {
-    use super::{WebEvent, WebRequest, egui, is_payment, may_show, parts};
+    use super::{BLANK, WebEvent, WebRequest, egui, is_payment, may_show, parts};
     use crate::theme;
     use crate::widgets::{self, Icon};
     use anyhow::{Context as _, Result};
@@ -77,6 +79,8 @@ mod native {
     struct Shared {
         url: String,
         loading: bool,
+        /// Whether a real page has been shown.
+        started: bool,
         /// An address that the page wanted to open in a new window.
         popup: Option<String>,
         /// An address that belongs in the user's browser.
@@ -118,7 +122,7 @@ mod native {
                 .with_incognito(true)
                 .with_visible(false)
                 .with_background_color((15, 20, 28, 255))
-                .with_url("about:blank")
+                .with_url(BLANK)
                 .with_navigation_handler(move |url| {
                     if is_payment(&url) {
                         navigation(&|shared| shared.payment = Some(url.clone()));
@@ -134,6 +138,7 @@ mod native {
                     load(&|shared| {
                         shared.loading = matches!(event, PageLoadEvent::Started);
                         shared.url.clone_from(&url);
+                        shared.started |= url != BLANK;
                     });
                 })
                 .build_as_child(window)
@@ -188,6 +193,14 @@ mod native {
                 let _ = self.view.load_url(&popup);
             }
             let mut event = None;
+            let left = {
+                let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                shared.started && shared.url == BLANK
+            };
+            if left {
+                // Went back to before the first page.
+                return Some(WebEvent::Close);
+            }
             ui.horizontal(|ui| {
                 if widgets::icon_button(ui, Icon::Back, "Back", theme::RAISED, 34.0).clicked() {
                     // Without anything to go back to, this leaves the page.

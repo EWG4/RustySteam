@@ -318,29 +318,6 @@ impl Task {
         }
     }
 
-    /// The depots of components that the app shares with others.
-    async fn components(
-        &self,
-        app: &AppInfo,
-        context: &ContentContext,
-    ) -> Result<Vec<DepotInfo>, ProtoError> {
-        let wanted = shared(app);
-        let mut sources: Vec<_> = wanted.iter().map(|(source, _)| *source).collect();
-        sources.sort_unstable();
-        sources.dedup();
-        if sources.is_empty() {
-            return Ok(Vec::new());
-        }
-        let apps = context.session.app_info(&sources).await?;
-        let platform = &self.request.platform;
-        let found = apps
-            .iter()
-            .flat_map(|source| platform.select(source, &context.owned, PUBLIC_BRANCH));
-        Ok(found
-            .filter(|depot| wanted.contains(&(depot.source_app, depot.id)))
-            .collect())
-    }
-
     async fn download_app(&mut self) -> Result<PathBuf> {
         let app_id = self.request.app_id;
         let mut content = self.content.clone();
@@ -375,7 +352,9 @@ impl Task {
         if self.request.with_components {
             // Games start without them more often than not, so this is no reason to fail.
             match self
-                .unless_stopped(async { Ok(self.components(app, &context).await) })
+                .unless_stopped(async {
+                    Ok(components(app, &self.request.platform, &context).await)
+                })
                 .await?
             {
                 Ok(components) => depots.extend(components),
@@ -498,6 +477,28 @@ impl Task {
         self.update.progress = finished;
         Ok(target)
     }
+}
+
+/// The depots of components that the app shares with others.
+async fn components(
+    app: &AppInfo,
+    platform: &Platform,
+    context: &ContentContext,
+) -> Result<Vec<DepotInfo>, ProtoError> {
+    let wanted = shared(app);
+    let mut sources: Vec<_> = wanted.iter().map(|(source, _)| *source).collect();
+    sources.sort_unstable();
+    sources.dedup();
+    if sources.is_empty() {
+        return Ok(Vec::new());
+    }
+    let apps = context.session.app_info(&sources).await?;
+    let found = apps
+        .iter()
+        .flat_map(|source| platform.select(source, &context.owned, PUBLIC_BRANCH));
+    Ok(found
+        .filter(|depot| wanted.contains(&(depot.source_app, depot.id)))
+        .collect())
 }
 
 /// Progress of the whole app, given the completed depots and the current one.
@@ -702,6 +703,48 @@ mod tests {
         assert_eq!(retry_delay(99), Duration::from_secs(160));
     }
 
+    async fn anonymous() -> Result<(ContentContext, rustysteam_proto::SessionStreams)> {
+        let servers = rustysteam_proto::session::discover_servers().await?;
+        let logon = rustysteam_proto::Logon::Anonymous;
+        let (session, streams) = CmSession::connect(&servers, logon).await?;
+        let owned = Arc::new(session.entitlements().await?);
+        let client = ContentClient::connect(session.clone(), Arc::clone(&owned)).await?;
+        let context = ContentContext {
+            session,
+            client,
+            owned,
+        };
+        Ok((context, streams))
+    }
+
+    /// Finds the component that a real game asks for. Its files need an account.
+    #[tokio::test]
+    #[ignore = "asks Steam"]
+    async fn shared_components_of_a_game_are_found() -> Result<()> {
+        const GAME: u32 = 928840;
+        const DIRECTX: u32 = 228990;
+        let (mut context, _streams) = anonymous().await?;
+        let apps = context.session.app_info(&[GAME]).await?;
+        let platform = Platform {
+            os: "windows".into(),
+            architecture: "64".into(),
+            language: "english".into(),
+        };
+        let found = components(&apps[0], &platform, &context).await?;
+        assert!(found.is_empty(), "there is no license");
+        context.owned = Arc::new(Entitlements::from_packages(&[
+            rustysteam_proto::PackageInfo {
+                id: 0,
+                apps: [228980].into(),
+                depots: [DIRECTX].into(),
+            },
+        ]));
+        let found = components(&apps[0], &platform, &context).await?;
+        assert_eq!((found.len(), found[0].id), (1, DIRECTX));
+        assert_eq!(found[0].source_app, 228980);
+        Ok(())
+    }
+
     /// Installs, damages, repairs and removes a free app that Steam hands out to everyone.
     #[tokio::test]
     #[ignore = "downloads from Steam"]
@@ -713,16 +756,8 @@ mod tests {
         let root = libraries.iter().next().unwrap().root().to_owned();
         let installs: Installs = Arc::new(std::sync::Mutex::new(libraries));
 
-        let servers = rustysteam_proto::session::discover_servers().await?;
-        let anonymous = rustysteam_proto::Logon::Anonymous;
-        let (session, _streams) = CmSession::connect(&servers, anonymous).await?;
-        let owned = Arc::new(session.entitlements().await?);
-        let client = ContentClient::connect(session.clone(), Arc::clone(&owned)).await?;
-        let (_content, content) = watch::channel(Some(ContentContext {
-            session,
-            client,
-            owned,
-        }));
+        let (context, _streams) = anonymous().await?;
+        let (_content, content) = watch::channel(Some(context));
         let (events, mut received) = mpsc::channel(1024);
         let ui = UiSender {
             events,

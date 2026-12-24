@@ -280,9 +280,9 @@ fn distinct(items: Vec<RawItem>) -> Vec<StoreItem> {
 fn is_steam_picture(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|url| {
         url.scheme() == "https"
-            && url
-                .host_str()
-                .is_some_and(|host| host.ends_with(".steamstatic.com"))
+            && url.host_str().is_some_and(|host| {
+                host.ends_with(".steamstatic.com") || host.ends_with(".steamusercontent.com")
+            })
     })
 }
 
@@ -293,6 +293,9 @@ mod tests {
     #[test]
     fn pictures_only_come_from_steam() {
         assert!(is_steam_picture("https://avatars.steamstatic.com/a.jpg"));
+        assert!(is_steam_picture(
+            "https://images.steamusercontent.com/ugc/1/A/"
+        ));
         for url in [
             "http://avatars.steamstatic.com/a.jpg",
             "https://steamstatic.com.evil.example/a.jpg",

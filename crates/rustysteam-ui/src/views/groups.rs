@@ -8,6 +8,7 @@ use crate::theme::{self, ACCENT_FILL, MUTED, RAISED, SURFACE, TEXT};
 use crate::widgets::{self, Icon};
 use eframe::egui::{self, Align, Key, Label, Layout, Margin, ScrollArea, Sense, Ui, pos2, vec2};
 use rustysteam_app::backend::{Action, Answer, Query, WebPage};
+use rustysteam_community::groups::Group;
 use rustysteam_friends::ConnectionState;
 use std::time::Duration;
 
@@ -58,7 +59,7 @@ impl GroupsView {
             .show(ui, |ui| {
                 ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     for group in groups {
-                        let title = format!("{}  ({} online)", group.name, group.online);
+                        let title = format!("{}  ({} online)", title(state, group), group.online);
                         ui.add(Label::new(theme::title(title, 14.5)).truncate());
                         for room in &group.rooms {
                             let id = (group.id, room.id);
@@ -87,7 +88,7 @@ impl GroupsView {
                     let room_name = rooms.iter().find(|entry| entry.id == room);
                     let title = format!(
                         "{}  ·  {}",
-                        known.map_or("", |entry| entry.name.as_str()),
+                        known.map(|entry| title(state, entry)).unwrap_or_default(),
                         room_name.map_or("", |entry| entry.name.as_str())
                     );
                     self.room(ui, state, images, group, room, &title);
@@ -188,6 +189,20 @@ impl GroupsView {
                     ui.add(Label::new(&message.text).wrap());
                 }
             });
+    }
+}
+
+/// Groups that somebody has started with friends often have no name.
+fn title(state: &State, group: &Group) -> String {
+    if !group.name.is_empty() {
+        return group.name.clone();
+    }
+    let members = group.members.iter().take(3);
+    let names: Vec<_> = members.map(|member| person(state, *member)).collect();
+    if names.is_empty() {
+        "Unnamed group".to_owned()
+    } else {
+        names.join(", ")
     }
 }
 

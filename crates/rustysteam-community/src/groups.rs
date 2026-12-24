@@ -23,6 +23,8 @@ pub struct Group {
     pub name: String,
     pub tagline: String,
     pub online: u32,
+    /// Some of the members, for groups without a name.
+    pub members: Vec<u64>,
     /// Hexadecimal SHA-1 of the picture.
     pub avatar: Option<String>,
     pub rooms: Vec<Room>,
@@ -57,6 +59,7 @@ pub async fn groups(session: &CmSession) -> Result<Vec<Group>> {
             name: group.chat_group_name().to_owned(),
             tagline: group.chat_group_tagline().to_owned(),
             online: group.active_member_count(),
+            members: group.top_members.iter().copied().map(steam_id).collect(),
             avatar: known.then(|| avatar.iter().map(|byte| format!("{byte:02x}")).collect()),
             rooms: rooms
                 .into_iter()
