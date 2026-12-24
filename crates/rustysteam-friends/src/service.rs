@@ -6,7 +6,8 @@ use crate::roster::{Friend, PersonaState, Roster};
 use crate::supervisor::Outcome;
 use futures_util::StreamExt;
 use rustysteam_proto::messages::steammessages_clientserver_friends::{
-    CMsgClientChangeStatus, CMsgClientRequestFriendData,
+    CMsgClientAddFriend, CMsgClientAddFriendResponse, CMsgClientChangeStatus,
+    CMsgClientRemoveFriend, CMsgClientRequestFriendData,
 };
 use rustysteam_proto::messages::steammessages_friendmessages_steamclient::{
     CFriendMessages_GetRecentMessages_Request, CFriendMessages_IncomingMessage_Notification,
@@ -39,8 +40,29 @@ const ENTRY_TEXT: i32 = 1;
 const ENTRY_TYPING: i32 = 2;
 
 pub enum FriendsCommand {
-    Send { friend: u64, text: String },
-    LoadHistory { friend: u64 },
+    Send {
+        friend: u64,
+        text: String,
+    },
+    LoadHistory {
+        friend: u64,
+    },
+    /// Tells the other side that a message is being written.
+    Typing {
+        friend: u64,
+    },
+    /// Sends a friend request.
+    Add {
+        person: u64,
+    },
+    /// Accepts a friend request.
+    Accept {
+        person: u64,
+    },
+    /// Ends a friendship, or declines or withdraws a request.
+    Remove {
+        person: u64,
+    },
 }
 
 /// Leaves out the message text.
@@ -49,6 +71,10 @@ impl fmt::Debug for FriendsCommand {
         f.write_str(match self {
             Self::Send { .. } => "Send",
             Self::LoadHistory { .. } => "LoadHistory",
+            Self::Typing { .. } => "Typing",
+            Self::Add { .. } => "Add",
+            Self::Accept { .. } => "Accept",
+            Self::Remove { .. } => "Remove",
         })
     }
 }
@@ -69,6 +95,8 @@ pub enum FriendsEvent {
         text: String,
         reason: String,
     },
+    /// The outcome of a friend request, to be shown to the user.
+    Answer(String),
 }
 
 enum Done {
@@ -264,6 +292,60 @@ async fn execute(session: CmSession, command: FriendsCommand) -> Done {
                 Done::Nothing
             }
         },
+        FriendsCommand::Typing { friend } => {
+            let request = CFriendMessages_SendMessage_Request {
+                steamid: Some(friend),
+                chat_entry_type: Some(ENTRY_TYPING),
+                ..Default::default()
+            };
+            if let Err(error) = session.connection().service_method(request).await {
+                debug!(%error, "could not tell that somebody is typing");
+            }
+            Done::Nothing
+        }
+        FriendsCommand::Add { person } | FriendsCommand::Accept { person } => {
+            let accepted = matches!(command, FriendsCommand::Accept { .. });
+            let request = CMsgClientAddFriend {
+                steamid_to_add: Some(person),
+                ..Default::default()
+            };
+            let answer: Result<CMsgClientAddFriendResponse, _> =
+                session.connection().job(request).await;
+            Done::Event(FriendsEvent::Answer(match answer {
+                Ok(answer) if accepted && answer.eresult() == 1 => {
+                    format!("You and {} are friends now", answer.persona_name_added())
+                }
+                Ok(answer) => added(answer.eresult(), answer.persona_name_added()),
+                Err(error) => format!("The friend request failed: {error}"),
+            }))
+        }
+        FriendsCommand::Remove { person } => {
+            let request = CMsgClientRemoveFriend {
+                friendid: Some(person),
+                ..Default::default()
+            };
+            // Steam answers with a new friends list.
+            match session.connection().send(request).await {
+                Ok(()) => Done::Nothing,
+                Err(error) => {
+                    Done::Event(FriendsEvent::Answer(format!("That did not work: {error}")))
+                }
+            }
+        }
+    }
+}
+
+/// What Steam's answer to a friend request means.
+fn added(code: i32, name: &str) -> String {
+    let name = if name.is_empty() { "This person" } else { name };
+    match code {
+        1 => format!("Friend request sent to {name}"),
+        14 | 29 => format!("{name} is your friend already, or was asked before"),
+        15 => "Your account cannot send friend requests yet, or was blocked".to_owned(),
+        25 => "Your friends list is full".to_owned(),
+        40 => format!("{name} has blocked you"),
+        84 => "Too many requests. Try again later".to_owned(),
+        code => format!("Steam has refused the friend request (code {code})"),
     }
 }
 
@@ -370,6 +452,13 @@ mod tests {
         let typing = incoming(&notification(ENTRY_TYPING));
         assert!(matches!(typing, Some(FriendsEvent::Typing { friend: 7 })));
         assert!(incoming(&notification(99)).is_none());
+    }
+
+    #[test]
+    fn answers_to_friend_requests_are_explained() {
+        assert_eq!(added(1, "Ann"), "Friend request sent to Ann");
+        assert!(added(25, "").contains("full"));
+        assert!(added(999, "").contains("999"));
     }
 
     #[test]

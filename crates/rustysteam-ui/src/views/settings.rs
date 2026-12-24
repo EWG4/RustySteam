@@ -1,10 +1,13 @@
 use super::{BROWSER_NOTE, format_bytes, readable_path};
+use crate::pick::{self, Purpose};
 use crate::state::{LoginStep, State};
 use crate::theme::{self, BAD, GOOD, WARNING};
-use eframe::egui::{self, Color32, RichText, ScrollArea, Ui};
+use crate::widgets;
+use eframe::egui::{self, Color32, RichText, ScrollArea, Sense, Ui, vec2};
 use rustysteam_app::backend::{Command, WebPage};
 use rustysteam_app::logging::LogLine;
 use rustysteam_friends::ConnectionState;
+use rustysteam_library::desktop;
 use rustysteam_library::managed::{LIBRARY_FOLDER, library_root};
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -114,36 +117,28 @@ impl SettingsView {
             let button = ui.add_enabled(folder.is_absolute(), egui::Button::new("Add library"));
             if button.on_hover_text(hint).clicked() {
                 if folder.is_dir() {
-                    if !folders.contains(&folder) {
-                        folders.push(folder);
-                        set_folders(state, folders);
-                    }
+                    state.add_library(folder);
                     self.new_folder.clear();
                 } else {
                     state.notice("This folder does not exist");
                 }
+            }
+            if pick::SUPPORTED && ui.button("Browse…").clicked() {
+                state.pick(ui.ctx(), Purpose::Library);
             }
         });
         ui.add_space(6.0);
         let mut detect = state.settings.detect_steam;
         let hint = "Reads the official client's list of games.";
         let label = "Also show games installed by the official Steam client";
-        if ui
-            .checkbox(&mut detect, label)
-            .on_hover_text(hint)
-            .changed()
-        {
+        if widgets::toggle(ui, &mut detect, label, hint) {
             set_detection(state, detect);
         }
         let mut restart = state.settings.restart_steam;
         let hint = "Steam only finds new games when it starts. It is never restarted while a game \
                     is running, or if it would ask you to sign in again.";
         let label = "Restart Steam after games were installed or removed in its library";
-        if ui
-            .checkbox(&mut restart, label)
-            .on_hover_text(hint)
-            .changed()
-        {
+        if widgets::toggle(ui, &mut restart, label, hint) {
             state.settings.restart_steam = restart;
             state.settings_changed = true;
             state.send(Command::RestartSteam(restart));
@@ -189,10 +184,11 @@ fn downloads(ui: &mut Ui, state: &mut State) {
                 when you ask for it.";
     let label = "Also download shared components that games ask for";
     let with_components = &mut state.settings.with_components;
-    state.settings_changed |= ui
-        .checkbox(with_components, label)
-        .on_hover_text(hint)
-        .changed();
+    state.settings_changed |= widgets::toggle(ui, with_components, label, hint);
+    let hint = "Otherwise, games with a new version are marked and you decide.";
+    let label = "Install new versions of games by themselves";
+    let auto_update = &mut state.settings.auto_update;
+    state.settings_changed |= widgets::toggle(ui, auto_update, label, hint);
     let hint = "Deletes downloaded covers and screenshots. They are fetched again when needed.";
     if ui
         .button("Clear picture cache")
@@ -210,12 +206,35 @@ fn interface(ui: &mut Ui, state: &mut State) {
     } else {
         "Keep running in the tray when the window is closed"
     };
-    let mut changed = ui
-        .checkbox(&mut settings.run_in_background, background)
-        .changed();
-    changed |= ui
-        .checkbox(&mut settings.animations, "Animations")
-        .changed();
+    let mut changed = widgets::toggle(ui, &mut settings.run_in_background, background, "");
+    changed |= widgets::toggle(ui, &mut settings.animations, "Animations", "");
+    let mut autostart = None;
+    if desktop::SUPPORTED {
+        let hint = "Starts in the tray, without a window.";
+        let label = "Start together with the computer";
+        if widgets::toggle(ui, &mut settings.autostart, label, hint) {
+            autostart = Some(settings.autostart);
+            changed = true;
+        }
+    }
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label("Colour");
+        for (index, (name, color, fill)) in theme::ACCENTS.into_iter().enumerate() {
+            let (rect, response) = ui.allocate_exact_size(vec2(34.0, 34.0), Sense::click());
+            let response = widgets::clickable(response, name).on_hover_text(name);
+            let grow = widgets::glow(ui, &response) * 2.0;
+            ui.painter().circle_filled(rect.center(), 11.0 + grow, fill);
+            if settings.accent == index {
+                let ring = egui::Stroke::new(2.5, color);
+                ui.painter().circle_stroke(rect.center(), 15.0, ring);
+            }
+            if response.clicked() {
+                settings.accent = index;
+                changed = true;
+            }
+        }
+    });
     ui.horizontal(|ui| {
         ui.label("Size of the interface");
         for scale in [0.85, 1.0, 1.15, 1.3, 1.5] {
@@ -228,6 +247,13 @@ fn interface(ui: &mut Ui, state: &mut State) {
         }
     });
     state.settings_changed |= changed;
+    if let Some(on) = autostart {
+        state.send(Command::SetAutostart(on));
+    }
+    ui.add_space(4.0);
+    if ui.button("Keyboard shortcuts").clicked() {
+        state.dialog = Some(crate::state::Dialog::Shortcuts);
+    }
 }
 
 fn account(ui: &mut Ui, state: &mut State) {

@@ -267,6 +267,21 @@ pub fn start(
     spawn().map_err(|source| LibraryError::Launch { app_id, source })
 }
 
+/// Starts a program that the user has added to the library.
+pub fn start_program(id: u32, program: &Path, arguments: &str) -> Result<Child> {
+    let mut command = Command::new(program);
+    if let Some(folder) = program.parent() {
+        command.current_dir(folder);
+    }
+    command
+        .args(split_arguments(arguments))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|source| LibraryError::Launch { app_id: id, source })
+}
+
 /// Asks the official client to start an app.
 pub fn start_in_steam(app_id: u32) -> Result<()> {
     open::that_detached(format!("steam://rungameid/{app_id}"))

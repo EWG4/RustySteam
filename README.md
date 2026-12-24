@@ -26,18 +26,23 @@
 | | v0.1.0 |
 | --- | --- |
 | **Sign in** | QR code, or password with Steam Guard (app and e-mail). Optional "Remember me" |
-| **Library** | Owned and installed games, search, filters, favorites, sorting, playtime, achievements, news |
+| **Library** | Owned and installed games, search, filters, favorites, hidden games, notes, playtime, news |
+| **Any game** | Programs from outside Steam in the same library, by button or by dragging them into the window |
+| **Achievements** | All of a game's achievements, with the date you unlocked them and how rare they are |
 | **Install** | Install, update, verify, continue and uninstall in one or more library folders |
-| **Play** | Direct launch of games that do not need Steam, with launch options and playtime |
-| **Store** | Featured, offers, categories, search, wishlist, prices for your country |
-| **Downloads** | Queue, pause and resume, bandwidth limit, retries, speed graph, SHA-1 of every file |
-| **Friends** | Presence, one-to-one chat with history, automatic reconnection |
+| **Play** | Direct launch of games that do not need Steam, with launch options, playtime and desktop shortcuts (Windows) |
+| **Store** | Featured, offers, categories, search, reviews, requirements, DLC, similar games, prices for your country |
+| **Wishlist** | See and change it, and add free games to your account |
+| **Downloads** | Queue, pause and resume, bandwidth limit, retries, automatic updates if you want them, SHA-1 of every file |
+| **Friends** | Presence, one-to-one chat with history, profiles, friend requests by code or address |
 | **Steam detection** | Optional: also lists games the official client has installed (read-only) |
 | **Community** | Profile, notifications, inventory, trade offers, market search and prices, Points Shop |
 | **Game hubs** | Workshop with subscriptions, guides, discussions, screenshots and artwork |
 | **Groups** | Group chats: read and write |
 | **Versions** | Public betas, choosing DLC, installers of shared components such as Visual C++ |
 | **More** | Collections (also imported from Steam), Steam Family, cloud saves to copy, own screenshots |
+| **Controls** | Ctrl+K finds any game, friend or page. Back and forward, right-click menus, F1 lists the shortcuts |
+| **Looks** | Animations that can be turned off, six colours, five sizes |
 
 ## Screenshots
 

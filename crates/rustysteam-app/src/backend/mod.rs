@@ -17,7 +17,7 @@ use crate::settings::{self, Settings};
 use crate::storage::{Inspector, Storage};
 use anyhow::{Context as _, Result};
 use downloads::{ContentContext, DownloadRequest, Downloads};
-use play::{PlayRequest, Sessions};
+use play::{PlayRequest, Program, Sessions};
 use rustysteam_auth::flow::Login;
 use rustysteam_auth::store::default_store;
 use rustysteam_auth::tokens;
@@ -36,12 +36,12 @@ use rustysteam_library::components::{self, Installer};
 use rustysteam_library::launch::{self, Compatibility, LaunchOption};
 use rustysteam_library::managed::{RemovalPlan, Removed};
 use rustysteam_library::{
-    AppMetadata, Libraries, Library, MetadataCache, find_steam_root, steam_client,
+    AppMetadata, Libraries, Library, MetadataCache, desktop, find_steam_root, steam_client,
 };
 use rustysteam_proto::CmSession;
 use rustysteam_proto::session::License;
 use rustysteam_store::{
-    AppPage, Artwork, Listing, NewsItem, Picture, StoreClient, StoreItem, Storefront, Tag,
+    AppPage, Artwork, Extras, Listing, NewsItem, Picture, StoreClient, StoreItem, Storefront, Tag,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -53,7 +53,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 const KEYRING_SERVICE: &str = "rustysteam";
 const LICENSE_SETTLE: Duration = Duration::from_secs(2);
@@ -93,6 +93,21 @@ pub enum Command {
         arguments: String,
         uses_vac: bool,
     },
+    /// Starts a program that the user has added to the library.
+    PlayOwn {
+        id: u32,
+        program: PathBuf,
+        arguments: String,
+    },
+    /// Puts a shortcut on the desktop that starts a game through this program.
+    CreateShortcut {
+        app_id: u32,
+        name: String,
+        /// Where to take the icon from.
+        icon: Option<PathBuf>,
+    },
+    /// Whether to start together with the computer.
+    SetAutostart(bool),
     /// Ends a game that was started by RustySteam.
     StopGame(u32),
     /// Opens the official client.
@@ -158,6 +173,11 @@ pub enum Command {
     LoadStorefront,
     SearchStore(String),
     LoadStorePage(u32),
+    /// Reviews, players, DLC and similar apps.
+    LoadExtras {
+        app_id: u32,
+        dlc: Vec<u32>,
+    },
     LoadCategories,
     /// Best-selling apps, optionally with a tag or only discounted ones.
     Browse(Browse),
@@ -224,6 +244,11 @@ pub enum Event {
     },
     /// Games started by RustySteam that are running.
     Running(BTreeSet<u32>),
+    /// A game that was started here has ended.
+    Played {
+        app_id: u32,
+        seconds: u64,
+    },
     /// The order of the downloads.
     Queue(Vec<u32>),
     Owned(Vec<AppMetadata>),
@@ -237,6 +262,10 @@ pub enum Event {
     StorePage {
         app_id: u32,
         result: Result<Box<AppPage>, String>,
+    },
+    Extras {
+        app_id: u32,
+        extras: Box<Extras>,
     },
     Categories(Vec<Tag>),
     BrowseResults {
@@ -551,11 +580,38 @@ impl Actor {
                 uses_vac,
             } => self.sessions.start(PlayRequest {
                 app_id,
-                folder,
-                option,
+                program: Program::Game {
+                    folder,
+                    option,
+                    uses_vac,
+                },
                 arguments,
-                uses_vac,
             }),
+            Command::PlayOwn {
+                id,
+                program,
+                arguments,
+            } => self.sessions.start(PlayRequest {
+                app_id: id,
+                program: Program::Own(program),
+                arguments,
+            }),
+            Command::CreateShortcut { app_id, name, icon } => {
+                self.with_own_path("The shortcut is on your desktop", move |path| {
+                    let arguments = format!("--play {app_id}");
+                    desktop::create_shortcut(&name, path, &arguments, icon.as_deref())
+                });
+            }
+            Command::SetAutostart(on) => {
+                let done = if on {
+                    "RustySteam will start with your computer"
+                } else {
+                    "RustySteam no longer starts with your computer"
+                };
+                self.with_own_path(done, move |path| {
+                    desktop::set_autostart(path, "--hidden", on)
+                });
+            }
             Command::StopGame(app_id) => self.sessions.stop(app_id),
             Command::PlayInSteam(app_id) => {
                 self.in_background(move || launch::start_in_steam(app_id));
@@ -617,6 +673,9 @@ impl Actor {
             Command::SearchStore(term) => shop::search(self.store.clone(), term, self.ui.clone()),
             Command::LoadStorePage(app_id) => {
                 shop::page(self.store.clone(), app_id, self.ui.clone());
+            }
+            Command::LoadExtras { app_id, dlc } => {
+                shop::extras(self.store.clone(), app_id, dlc, self.ui.clone());
             }
             Command::OpenWeb(page) => {
                 let steam_id = self.session.as_ref().map(StoredSession::steam_id);
@@ -918,6 +977,26 @@ impl Actor {
         });
     }
 
+    /// Does something with the path of this program, and says so when it has worked.
+    fn with_own_path(
+        &self,
+        done: &'static str,
+        work: impl FnOnce(&std::path::Path) -> rustysteam_library::Result<()> + Send + 'static,
+    ) {
+        let ui = self.ui.clone();
+        tokio::spawn(async move {
+            let work = move || {
+                let path = std::env::current_exe().map_err(|error| error.to_string())?;
+                work(&path).map_err(|error| error.to_string())
+            };
+            match spawn_blocking(work).await {
+                Ok(Ok(())) => ui.notice(done).await,
+                Ok(Err(error)) => ui.notice(error).await,
+                Err(error) => error!(%error, "background work failed"),
+            }
+        });
+    }
+
     fn plan_removal(&self, app_id: u32) {
         let ui = self.ui.clone();
         let installs = Arc::clone(&self.installs);
@@ -1015,8 +1094,11 @@ impl Actor {
         let Some(session) = session else { return };
         let ui = self.ui.clone();
         tokio::spawn(async move {
-            match account::top_achievements(&session, app_id).await {
+            match account::achievements(&session, app_id).await {
                 Ok(achievements) => {
+                    let unlocked = achievements.iter().filter(|entry| entry.unlocked.is_some());
+                    let (unlocked, total) = (unlocked.count(), achievements.len());
+                    debug!(app_id, unlocked, total, "achievements loaded");
                     ui.send(Event::Achievements {
                         app_id,
                         achievements,
@@ -1311,7 +1393,13 @@ async fn load_details(session: &CmSession, store: &StoreClient, ui: &UiSender) {
     info!(count = apps.len(), "playtimes loaded");
     ui.send(Event::Playtimes(playtimes)).await;
     match account::achievement_progress(session, &apps).await {
-        Ok(progress) => ui.send(Event::Progress(progress)).await,
+        Ok(progress) => {
+            for (app_id, found) in &progress {
+                let (unlocked, total) = (found.unlocked, found.total);
+                trace!(app_id, unlocked, total, "achievement progress");
+            }
+            ui.send(Event::Progress(progress)).await;
+        }
         Err(error) => warn!(%error, "could not load achievement progress"),
     }
 }

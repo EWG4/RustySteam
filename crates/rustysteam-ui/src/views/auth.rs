@@ -102,7 +102,7 @@ impl AuthView {
             for (method, label) in [(Method::Qr, "QR code"), (Method::Password, "Password")] {
                 let selected = self.method == method;
                 let fill = if selected {
-                    theme::ACCENT_FILL
+                    theme::accent_fill()
                 } else {
                     theme::RAISED
                 };
@@ -153,7 +153,7 @@ impl AuthView {
                 state.login = step;
                 ui.vertical_centered(|ui| {
                     ui.add_space(60.0);
-                    ui.add(egui::Spinner::new().size(34.0).color(theme::ACCENT));
+                    ui.add(egui::Spinner::new().size(34.0).color(theme::accent()));
                     ui.label(theme::muted(if starting {
                         "Looking for a saved login"
                     } else {

@@ -12,6 +12,7 @@
 
 pub mod account;
 pub mod components;
+pub mod desktop;
 pub mod discovery;
 pub mod error;
 pub mod launch;

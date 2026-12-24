@@ -8,6 +8,7 @@ pub mod downloads;
 pub mod friends;
 pub mod groups;
 pub mod library;
+pub mod palette;
 pub mod settings;
 pub mod store;
 
@@ -159,6 +160,98 @@ pub fn format_age(timestamp: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Draws every page and dialog with sample data. Nothing is clicked.
+    #[test]
+    fn everything_can_be_drawn() {
+        use crate::state::{Dialog, Tab};
+        use eframe::egui;
+        let context = egui::Context::default();
+        crate::theme::apply(&context);
+        let mut state = State::new(crate::demo::settings(), Default::default());
+        crate::demo::fill(&mut state);
+        let own = state.settings.own_games[0].clone();
+        let mut images = Images::default();
+        let mut frame = |draw: &mut dyn FnMut(&mut Ui, &mut Images)| {
+            let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(1280.0, 820.0));
+            for step in 0..3 {
+                let input = egui::RawInput {
+                    screen_rect: Some(screen),
+                    time: Some(f64::from(step)),
+                    ..Default::default()
+                };
+                let mut output = context.run_ui(input, |ui| draw(ui, &mut images));
+                assert!(!output.shapes.is_empty());
+                output.textures_delta.clear();
+            }
+        };
+        let mut page = app_page::AppPageView::default();
+        let mut library = library::LibraryView::default();
+        for app in [None, Some(620), Some(own.id)] {
+            state.open_app = app;
+            frame(&mut |ui, images| library.show(ui, &mut state, images, &mut page));
+        }
+        state.open_app = None;
+        let mut store = store::StoreView::default();
+        frame(&mut |ui, images| store.show(ui, &mut state, images));
+        let mut friends = friends::FriendsView::default();
+        for chat in [None, Some(2)] {
+            state.open_chat = chat;
+            frame(&mut |ui, images| friends.show(ui, &mut state, images));
+        }
+        frame(&mut |ui, images| downloads::show(ui, &mut state, images));
+        let mut settings = settings::SettingsView::default();
+        frame(&mut |ui, _| settings.show(ui, &mut state));
+        for name in [
+            "profile",
+            "notifications",
+            "inventory",
+            "offers",
+            "market",
+            "points",
+            "hubs",
+            "screenshots",
+            "cloud",
+            "family",
+        ] {
+            let mut view = community::CommunityView::default();
+            assert!(view.go(&mut state, name, None), "{name}");
+            frame(&mut |ui, images| view.show(ui, &mut state, images));
+        }
+        let added = Dialog::AddFriend {
+            text: "1".into(),
+            asked: Some("1".into()),
+        };
+        let versions = Dialog::Versions {
+            app_id: 620,
+            branch: None,
+            without_dlc: Default::default(),
+        };
+        let install = Dialog::Install {
+            app_id: 504230,
+            library: None,
+        };
+        for dialog in [
+            Dialog::OwnGame(own),
+            added,
+            versions,
+            install,
+            Dialog::Person(1),
+            Dialog::RemoveFriend(1),
+            Dialog::Shortcuts,
+            Dialog::NeedsSteam { app_id: 620 },
+        ] {
+            state.dialog = Some(dialog);
+            frame(&mut |ui, images| dialogs::show(ui.ctx(), &mut state, images));
+            assert!(state.dialog.is_some(), "it stays until it is answered");
+        }
+        let mut palette = palette::Palette::default();
+        palette.toggle();
+        frame(&mut |ui, images| {
+            assert!(palette.show(ui.ctx(), &state, images).is_none());
+        });
+        assert!(Tab::ALL.len() == 6 && palette.is_open());
+    }
 
     #[test]
     fn numbers_are_readable() {

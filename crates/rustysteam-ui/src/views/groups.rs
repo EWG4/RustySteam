@@ -4,7 +4,7 @@ use super::community::{own_id, person};
 use super::format_age;
 use crate::images::Images;
 use crate::state::{Remote, State};
-use crate::theme::{self, ACCENT_FILL, MUTED, RAISED, SURFACE, TEXT};
+use crate::theme::{self, MUTED, RAISED, SURFACE, TEXT};
 use crate::widgets::{self, Icon};
 use eframe::egui::{self, Align, Key, Label, Layout, Margin, ScrollArea, Sense, Ui, pos2, vec2};
 use rustysteam_app::backend::{Action, Answer, Query, WebPage};
@@ -32,7 +32,7 @@ impl GroupsView {
         let groups = match state.ask(&Query::Groups) {
             Remote::Ready(answer) => answer,
             Remote::Loading => {
-                ui.add(egui::Spinner::new().size(30.0).color(theme::ACCENT));
+                ui.add(egui::Spinner::new().size(30.0).color(theme::accent()));
                 return;
             }
             Remote::Failed(error) => {
@@ -138,7 +138,7 @@ impl GroupsView {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ready = online && !self.draft.trim().is_empty();
                     let send = egui::Button::new(theme::title("Send", 14.5))
-                        .fill(ACCENT_FILL)
+                        .fill(theme::accent_fill())
                         .min_size(vec2(80.0, 40.0));
                     let clicked = ui.add_enabled(ready, send).clicked();
                     let input = egui::TextEdit::singleline(&mut self.draft)
@@ -163,7 +163,7 @@ impl GroupsView {
                 });
             });
         let Some(Remote::Ready(answer)) = state.answers.get(&query).cloned() else {
-            ui.add(egui::Spinner::new().size(26.0).color(theme::ACCENT));
+            ui.add(egui::Spinner::new().size(26.0).color(theme::accent()));
             return;
         };
         let Answer::GroupHistory(messages) = answer.as_ref() else {
@@ -183,7 +183,7 @@ impl GroupsView {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             let name = person(state, message.sender);
-                            ui.label(theme::title(name, 14.0).color(theme::ACCENT));
+                            ui.label(theme::title(name, 14.0).color(theme::accent()));
                             ui.label(theme::muted(format_age(message.time)).size(12.0));
                         });
                         previous = message.sender;

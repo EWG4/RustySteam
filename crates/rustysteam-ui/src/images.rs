@@ -1,6 +1,7 @@
 //! Artwork as textures: requested when first drawn, dropped when not drawn for a while.
 
 use crate::theme;
+use crate::widgets;
 use eframe::egui::{
     self, Align2, Color32, ColorImage, CornerRadius, Rect, TextureHandle, TextureOptions, Ui, pos2,
     vec2,
@@ -15,8 +16,12 @@ const BUDGET: usize = 96 << 20;
 enum Slot {
     Loading,
     Missing,
-    Ready(TextureHandle),
+    /// With the time when it arrived.
+    Ready(TextureHandle, f64),
 }
+
+/// How long pictures take to appear.
+const FADE: f64 = 0.28;
 
 struct Entry {
     slot: Slot,
@@ -61,7 +66,8 @@ impl Images {
             Some(picture) => {
                 let size = [picture.width, picture.height];
                 let image = ColorImage::from_rgba_unmultiplied(size, &picture.rgba);
-                Slot::Ready(context.load_texture("artwork", image, TextureOptions::LINEAR))
+                let texture = context.load_texture("artwork", image, TextureOptions::LINEAR);
+                Slot::Ready(texture, context.input(|input| input.time))
             }
             None => Slot::Missing,
         };
@@ -71,7 +77,7 @@ impl Images {
 
     fn evict(&mut self) {
         let size = |entry: &Entry| match &entry.slot {
-            Slot::Ready(texture) => texture.byte_size(),
+            Slot::Ready(texture, _) => texture.byte_size(),
             _ => 0,
         };
         let mut total: usize = self.entries.values().map(size).sum();
@@ -95,12 +101,12 @@ impl Images {
     }
 
     /// The texture, or `None` while loading. `Err` if there is no such picture.
-    fn get(&mut self, artwork: &Artwork) -> Result<Option<TextureHandle>, ()> {
+    fn get(&mut self, artwork: &Artwork) -> Result<Option<(TextureHandle, f64)>, ()> {
         let frame = self.frame;
         if let Some(entry) = self.entries.get_mut(artwork) {
             entry.last_used = frame;
             return match &entry.slot {
-                Slot::Ready(texture) => Ok(Some(texture.clone())),
+                Slot::Ready(texture, since) => Ok(Some((texture.clone(), *since))),
                 Slot::Loading => Ok(None),
                 Slot::Missing => Err(()),
             };
@@ -125,26 +131,57 @@ impl Images {
         tint: Color32,
         fallback: &str,
     ) {
+        self.paint_zoomed(ui, rect, candidates, radius, tint, fallback, 0.0);
+    }
+
+    /// Like [`Self::paint`], with the picture enlarged by `zoom` within `rect`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "all of them describe one picture"
+    )]
+    pub fn paint_zoomed(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        candidates: &[Artwork],
+        radius: impl Into<CornerRadius>,
+        tint: Color32,
+        fallback: &str,
+        zoom: f32,
+    ) {
         if !ui.is_rect_visible(rect) {
             return;
         }
         let radius = radius.into();
+        let mut loading = false;
         for artwork in candidates {
             match self.get(artwork) {
-                Ok(Some(texture)) => {
+                Ok(Some((texture, since))) => {
+                    let shown = visibility(ui, since);
+                    if shown < 1.0 {
+                        ui.painter().rect_filled(rect, radius, theme::RAISED);
+                    }
                     let uv = crop(texture.resolution_vec2(), rect.size());
+                    let uv = Rect::from_center_size(uv.center(), uv.size() / (1.0 + zoom));
                     egui::Image::from_texture(&texture)
                         .uv(uv)
                         .corner_radius(radius)
-                        .tint(tint)
+                        .tint(tint.gamma_multiply(shown))
                         .paint_at(ui, rect);
                     return;
                 }
-                Ok(None) => break,
+                Ok(None) => {
+                    loading = true;
+                    break;
+                }
                 Err(()) => {}
             }
         }
-        ui.painter().rect_filled(rect, radius, theme::RAISED);
+        if loading {
+            widgets::skeleton(ui, rect, radius);
+        } else {
+            ui.painter().rect_filled(rect, radius, theme::RAISED);
+        }
         if !fallback.is_empty() {
             let size = (rect.height() * 0.12).clamp(12.0, 18.0);
             let galley = ui.painter().layout(
@@ -160,23 +197,37 @@ impl Images {
     }
 
     /// Paints the first of `candidates` that exists in full, centred in `rect`, on what is there.
-    pub fn paint_over(&mut self, ui: &Ui, rect: Rect, candidates: &[Artwork]) {
+    /// Returns `false` if none of them exists.
+    pub fn paint_over(&mut self, ui: &Ui, rect: Rect, candidates: &[Artwork]) -> bool {
+        self.paint_aligned(ui, rect, candidates, Align2::CENTER_CENTER)
+    }
+
+    pub fn paint_aligned(
+        &mut self,
+        ui: &Ui,
+        rect: Rect,
+        candidates: &[Artwork],
+        align: Align2,
+    ) -> bool {
         if !ui.is_rect_visible(rect) {
-            return;
+            return true;
         }
         for artwork in candidates {
             match self.get(artwork) {
-                Ok(Some(texture)) => {
+                Ok(Some((texture, since))) => {
                     let size = texture.resolution_vec2();
                     let scale = (rect.width() / size.x).min(rect.height() / size.y);
-                    let area = Rect::from_center_size(rect.center(), size * scale);
-                    egui::Image::from_texture(&texture).paint_at(ui, area);
-                    return;
+                    let area = align.align_size_within_rect(size * scale, rect);
+                    egui::Image::from_texture(&texture)
+                        .tint(Color32::WHITE.gamma_multiply(visibility(ui, since)))
+                        .paint_at(ui, area);
+                    return true;
                 }
-                Ok(None) => return,
+                Ok(None) => return true,
                 Err(()) => {}
             }
         }
+        false
     }
 
     /// Like [`Self::paint`], showing `preview` until `artwork` has been loaded.
@@ -195,6 +246,18 @@ impl Images {
         let shown = std::slice::from_ref(shown);
         self.paint(ui, rect, shown, radius, Color32::WHITE, "");
     }
+}
+
+/// From 0 to 1 while a picture appears.
+fn visibility(ui: &Ui, since: f64) -> f32 {
+    if !theme::motion() {
+        return 1.0;
+    }
+    let shown = (ui.input(|input| input.time) - since) / FADE;
+    if shown < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    shown.clamp(0.0, 1.0) as f32
 }
 
 /// The central part of a picture that has the proportions of `target`.

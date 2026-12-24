@@ -13,6 +13,7 @@ use rustysteam_community::market::{MarketItem, Quote};
 use rustysteam_community::{
     CommunityError, Result, WebClient, WebLogin, account, cloud, files, forum, groups, market,
 };
+use rustysteam_library::account::add_free_app;
 use rustysteam_proto::CmSession;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -27,6 +28,10 @@ const COPY_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Query {
     Profile,
+    /// The profile of somebody else.
+    Person(u64),
+    /// Who a friend code or the address of a profile belongs to.
+    FindPerson(String),
     Inventory {
         app_id: u32,
         context: u64,
@@ -92,7 +97,11 @@ impl Query {
     pub fn is_public(&self) -> bool {
         matches!(
             self,
-            Self::Market { .. } | Self::Quote { .. } | Self::Topics { .. } | Self::Thread { .. }
+            Self::FindPerson(_)
+                | Self::Market { .. }
+                | Self::Quote { .. }
+                | Self::Topics { .. }
+                | Self::Thread { .. }
         )
     }
 }
@@ -100,6 +109,7 @@ impl Query {
 #[derive(Debug, Clone)]
 pub enum Answer {
     Profile(Profile),
+    Person(u64),
     Inventory(Inventory),
     TradeOffers(Vec<TradeOffer>),
     Notifications(Notifications),
@@ -124,6 +134,13 @@ pub enum Answer {
 /// Something the user has asked to change.
 #[derive(Clone)]
 pub enum Action {
+    /// Puts an app on the wishlist, or takes it off.
+    Wish {
+        app_id: u32,
+        on: bool,
+    },
+    /// Adds a free app to the account.
+    AddFreeApp(u32),
     MarkNotificationsRead,
     Subscribe {
         app_id: u32,
@@ -179,6 +196,9 @@ async fn answer(asker: &Asker, query: &Query) -> Result<Answer> {
     let web = &asker.web;
     // Public pages need no login.
     match query {
+        Query::FindPerson(text) => {
+            return Ok(Answer::Person(account::find_person(web, text).await?));
+        }
         Query::Market { term, app_id } => {
             let items = market::search(web, term, *app_id).await?;
             return Ok(Answer::Market(items));
@@ -210,6 +230,7 @@ async fn answer(asker: &Asker, query: &Query) -> Result<Answer> {
     let session = asker.session()?;
     Ok(match query {
         Query::Profile => Answer::Profile(account::profile(session, session.steam_id()).await?),
+        Query::Person(id) => Answer::Profile(account::profile(session, *id).await?),
         Query::Inventory {
             app_id,
             context,
@@ -247,7 +268,8 @@ async fn answer(asker: &Asker, query: &Query) -> Result<Answer> {
             Answer::GroupHistory(groups::history(session, *group, *room).await?)
         }
         Query::Collections => Answer::Collections(cloud::collections(session).await?),
-        Query::TradeOffers
+        Query::FindPerson(_)
+        | Query::TradeOffers
         | Query::CloudApps
         | Query::CloudFiles(_)
         | Query::Market { .. }
@@ -277,6 +299,18 @@ pub fn look_up(asker: Asker, query: Query, ui: UiSender) {
 async fn perform(asker: &Asker, action: &Action) -> Result<Option<String>> {
     let session = asker.session()?;
     match action {
+        Action::Wish { app_id, on } => account::wish(session, *app_id, *on).await?,
+        Action::AddFreeApp(app_id) => {
+            let refused = CommunityError::Response("Steam did not add this app");
+            return match add_free_app(session, *app_id).await {
+                Ok(true) => Ok(Some("The game is in your library now".to_owned())),
+                Ok(false) => Err(refused),
+                Err(error) => {
+                    warn!(%error, "could not add a free app");
+                    Err(refused)
+                }
+            };
+        }
         Action::MarkNotificationsRead => account::mark_notifications_read(session).await?,
         Action::Subscribe { app_id, id, on } => {
             files::subscribe(session, *app_id, *id, *on).await?;
@@ -307,7 +341,7 @@ fn outdated(action: &Action) -> Option<Query> {
             group: *group,
             room: *room,
         }),
-        Action::CopyCloudFiles { .. } => None,
+        Action::CopyCloudFiles { .. } | Action::Wish { .. } | Action::AddFreeApp(_) => None,
     }
 }
 

@@ -44,6 +44,9 @@ pub enum LibraryError {
 
     #[error("could not launch app {app_id}: {source}")]
     Launch { app_id: u32, source: std::io::Error },
+
+    #[error("the desktop could not be changed: {0}")]
+    Desktop(std::io::Error),
 }
 
 #[cfg(test)]

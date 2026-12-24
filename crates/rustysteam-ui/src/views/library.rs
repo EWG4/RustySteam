@@ -1,10 +1,11 @@
-use super::app_page::AppPageView;
+use super::app_page::{AppPageView, quick_menu};
 use super::{format_age, format_bytes, format_playtime};
 use crate::images::{Images, app_artwork};
-use crate::state::State;
+use crate::state::{Dialog, State};
 use crate::theme::{self, MUTED, PLAY, RADIUS, TEXT};
 use crate::widgets::{self, Icon};
 use eframe::egui::{self, Color32, Rect, ScrollArea, Sense, Ui, pos2, vec2};
+use rustysteam_app::settings::FIRST_OWN_ID;
 use rustysteam_library::AppKind;
 use rustysteam_store::{Artwork, ArtworkKind};
 use std::cmp::Reverse;
@@ -37,11 +38,13 @@ enum Filter {
     Managed,
     Steam,
     Favorites,
+    Own,
     Tools,
+    Hidden,
 }
 
 impl Filter {
-    const ALL: [(Self, &str, &str); 6] = [
+    const ALL: [(Self, &str, &str); 8] = [
         (Self::All, "All", "Every game on your account"),
         (Self::Installed, "Installed", "Ready to play"),
         (
@@ -59,11 +62,18 @@ impl Filter {
             "Favorites",
             "Games you have marked with a star",
         ),
+        (Self::Own, "Non-Steam", "Programs you have added yourself"),
         (Self::Tools, "Tools", "Servers, SDKs and other tools"),
+        (Self::Hidden, "Hidden", "Games you have hidden"),
     ];
 
-    fn admits(self, entry: &Entry, favorite: bool) -> bool {
+    fn admits(self, entry: &Entry, favorite: bool, hidden: bool) -> bool {
+        if hidden != (self == Self::Hidden) {
+            return false;
+        }
         match self {
+            Self::Hidden => true,
+            Self::Own => entry.app_id >= FIRST_OWN_ID,
             Self::All => !entry.tool,
             Self::Installed => entry.installed,
             Self::Managed => entry.managed,
@@ -129,12 +139,14 @@ impl LibraryView {
             left: 18,
             ..egui::Margin::ZERO
         });
-        egui::CentralPanel::default()
-            .frame(frame)
-            .show(ui, |ui| match state.open_app {
+        egui::CentralPanel::default().frame(frame).show(ui, |ui| {
+            let shown = widgets::entrance(ui, egui::Id::unique("library page"), state.open_app);
+            ui.multiply_opacity(shown);
+            match state.open_app {
                 Some(app_id) => page.show(ui, state, images, app_id),
                 None => self.overview(ui, state, images),
-            });
+            }
+        });
     }
 
     fn sidebar(&mut self, ui: &mut Ui, state: &mut State, images: &mut Images) {
@@ -142,6 +154,16 @@ impl LibraryView {
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
             for (filter, label, hint) in Filter::ALL {
+                let settings = &state.settings;
+                // Only offered once there is something in them.
+                let empty = match filter {
+                    Filter::Own => settings.own_games.is_empty(),
+                    Filter::Hidden => settings.hidden.is_empty(),
+                    _ => false,
+                };
+                if empty && self.filter != filter {
+                    continue;
+                }
                 if widgets::chip(ui, self.filter == filter, label, hint) {
                     self.filter = filter;
                     state.open_app = None;
@@ -235,6 +257,10 @@ impl LibraryView {
                 if ui.button(label).clicked() {
                     self.as_list = !self.as_list;
                 }
+                let hint = "Any program on this computer. You can also drag it into the window.";
+                if ui.button("Add a game").on_hover_text(hint).clicked() {
+                    state.dialog = Some(Dialog::OwnGame(Default::default()));
+                }
             });
         });
         ui.add_space(4.0);
@@ -251,7 +277,9 @@ impl LibraryView {
                     && self.collection.is_none()
                 {
                     self.continue_playing(ui, state, images);
+                    self.recent(ui, state, images);
                     news(ui, state, images);
+                    ui.label(theme::title("All games", 17.0));
                 }
                 if self.entries.is_empty() {
                     let (headline, hint) = self.nothing(state);
@@ -302,7 +330,8 @@ impl LibraryView {
             app_artwork(entry.app_id, ArtworkKind::Hero, entry.hero.as_deref()),
             app_artwork(entry.app_id, ArtworkKind::Header, None),
         ];
-        images.paint(ui, rect, &artwork, RADIUS, Color32::WHITE, "");
+        let look = (Color32::WHITE, 0.0);
+        paint_entry(ui, images, entry, rect, &artwork, RADIUS, look);
         let shade = Rect::from_min_max(pos2(rect.left(), rect.top() + 50.0), rect.max);
         widgets::fade(ui.painter(), shade, theme::BACKGROUND);
         let left = rect.left() + 22.0;
@@ -333,6 +362,49 @@ impl LibraryView {
         ui.add_space(8.0);
     }
 
+    /// A row of the games that were played last, after the one in the banner.
+    fn recent(&self, ui: &mut Ui, state: &mut State, images: &mut Images) {
+        const TILE: f32 = 210.0;
+        let mut recent: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|entry| entry.last_played > 0)
+            .collect();
+        // Below this, the grid shows the same.
+        if recent.len() < 4 {
+            return;
+        }
+        recent.sort_by_key(|entry| Reverse(entry.last_played));
+        ui.label(theme::title("Recently played", 17.0));
+        let count = (((ui.available_width() + 16.0) / (TILE + 16.0)) as usize).max(1);
+        let recent = &recent[..recent.len().min(count)];
+        ui.push_id("recent", |ui| {
+            let height = |width: f32| width * 215.0 / 460.0 + 46.0;
+            widgets::tile_grid(ui, recent.len(), TILE, height, |ui, index, rect| {
+                let entry = recent[index];
+                let id = ui.scope_id().with(entry.app_id);
+                let response = widgets::tile(ui, id, rect, &entry.name);
+                let picture = rect.with_max_y(rect.bottom() - 46.0);
+                let [_, hero, header] = artwork(entry);
+                let zoom = widgets::glow(ui, &response) * 0.06;
+                let look = (Color32::WHITE, zoom);
+                paint_entry(ui, images, entry, picture, &[header, hero], RADIUS, look);
+                widgets::highlight(ui, &response, picture);
+                let at = pos2(rect.left(), picture.bottom() + 6.0);
+                let width = rect.width();
+                widgets::text_line(ui, at, width, &entry.name, theme::strong(13.5), TEXT);
+                let at = at + vec2(0.0, 19.0);
+                let age = format_age(entry.last_played);
+                widgets::text_line(ui, at, width, &age, theme::body(12.0), MUTED);
+                if response.clicked() {
+                    state.show_app(entry.app_id);
+                }
+                response.context_menu(|ui| quick_menu(ui, state, entry.app_id));
+            });
+        });
+        ui.add_space(8.0);
+    }
+
     fn rebuild(&mut self, state: &State) {
         let search = self.search.trim().to_lowercase();
         let favorites = state.settings.favorites.len();
@@ -356,9 +428,10 @@ impl LibraryView {
         });
         entries.retain(|entry| {
             let favorite = state.settings.favorites.contains(&entry.app_id);
+            let hidden = state.settings.hidden.contains(&entry.app_id);
             let collected = collection.is_none_or(|found| found.apps.contains(&entry.app_id));
             collected
-                && self.filter.admits(entry, favorite)
+                && self.filter.admits(entry, favorite, hidden)
                 && entry.name.to_lowercase().contains(&key.2)
         });
         entries.sort_by_cached_key(|entry| entry.name.to_lowercase());
@@ -424,6 +497,13 @@ fn entries(state: &State) -> Vec<Entry> {
             entry.last_played = entry.last_played.max(played.last_played);
         }
     }
+    for own in &state.settings.own_games {
+        let mut entry = new(own.id, &own.name);
+        entry.installed = true;
+        entry.last_played = own.last_played;
+        entry.minutes = own.seconds_played / 60;
+        entries.insert(own.id, entry);
+    }
     entries.into_values().collect()
 }
 
@@ -451,15 +531,41 @@ fn news(ui: &mut Ui, state: &mut State, images: &mut Images) {
     ui.label(theme::title("News from your games", 17.0));
     super::news_cards(ui, state, images, &news);
     ui.add_space(8.0);
-    ui.label(theme::title("All games", 17.0));
 }
 
+/// Own programs have none, which is found out without asking Steam.
 fn artwork(entry: &Entry) -> [Artwork; 3] {
+    if entry.app_id >= FIRST_OWN_ID {
+        return [const { Artwork::Avatar(String::new()) }; 3];
+    }
     [
         app_artwork(entry.app_id, ArtworkKind::Cover, entry.cover.as_deref()),
         app_artwork(entry.app_id, ArtworkKind::Hero, entry.hero.as_deref()),
         app_artwork(entry.app_id, ArtworkKind::Header, None),
     ]
+}
+
+/// Paints the first of `candidates`, or an emblem for own programs.
+fn paint_entry(
+    ui: &Ui,
+    images: &mut Images,
+    entry: &Entry,
+    rect: Rect,
+    candidates: &[Artwork],
+    radius: u8,
+    (tint, zoom): (Color32, f32),
+) {
+    if entry.app_id >= FIRST_OWN_ID {
+        widgets::emblem(ui, rect, radius, &entry.name);
+        return;
+    }
+    // Small pictures have the name next to them.
+    let fallback = if rect.width() > 120.0 {
+        &entry.name
+    } else {
+        ""
+    };
+    images.paint_zoomed(ui, rect, candidates, radius, tint, fallback, zoom);
 }
 
 /// Games that are not installed are shown dimmed.
@@ -476,6 +582,7 @@ fn detail(entry: &Entry) -> String {
         _ if entry.managed && !entry.installed => "Incomplete".to_owned(),
         (false, _) => "Not installed".to_owned(),
         _ if entry.update => "Update available".to_owned(),
+        _ if entry.app_id >= FIRST_OWN_ID => "Your own program".to_owned(),
         (true, 0) => "Installed".to_owned(),
         (true, size) => format_bytes(size),
     }
@@ -499,7 +606,8 @@ fn row(ui: &mut Ui, state: &mut State, images: &mut Images, entry: &Entry) {
     }
     let picture = Rect::from_min_size(rect.min + vec2(6.0, 5.0), vec2(40.0, 24.0));
     let [_, hero, header] = artwork(entry);
-    images.paint(ui, picture, &[header, hero], 4, tint(entry, selected), "");
+    let look = (tint(entry, selected), 0.0);
+    paint_entry(ui, images, entry, picture, &[header, hero], 4, look);
     let running = state.running.contains(&entry.app_id);
     let color = match entry.installed {
         _ if running => theme::IN_GAME,
@@ -514,7 +622,7 @@ fn row(ui: &mut Ui, state: &mut State, images: &mut Images, entry: &Entry) {
         let color = if running {
             theme::IN_GAME
         } else {
-            theme::ACCENT
+            theme::accent()
         };
         let center = pos2(rect.right() - 12.0, rect.center().y);
         ui.painter().circle_filled(center, 4.0, color);
@@ -522,6 +630,10 @@ fn row(ui: &mut Ui, state: &mut State, images: &mut Images, entry: &Entry) {
     if response.clicked() {
         state.show_app(entry.app_id);
     }
+    if response.double_clicked() && entry.installed && !running {
+        state.play(entry.app_id);
+    }
+    response.context_menu(|ui| quick_menu(ui, state, entry.app_id));
 }
 
 /// A line of the list that can replace the grid.
@@ -541,14 +653,8 @@ fn detail_row(ui: &mut Ui, state: &mut State, images: &mut Images, entry: &Entry
     ui.painter().rect_filled(rect, 8.0, fill);
     let picture = Rect::from_min_size(rect.min + vec2(8.0, 8.0), vec2(90.0, 42.0));
     let [_, hero, header] = artwork(entry);
-    images.paint(
-        ui,
-        picture,
-        &[header, hero],
-        5,
-        tint(entry, highlighted),
-        "",
-    );
+    let look = (tint(entry, highlighted), 0.0);
+    paint_entry(ui, images, entry, picture, &[header, hero], 5, look);
     let left = picture.right() + 14.0;
     let columns = rect.width() * 0.5;
     let name_at = pos2(left, rect.top() + 11.0);
@@ -570,6 +676,7 @@ fn detail_row(ui: &mut Ui, state: &mut State, images: &mut Images, entry: &Entry
     if response.clicked() {
         state.show_app(entry.app_id);
     }
+    response.context_menu(|ui| quick_menu(ui, state, entry.app_id));
 }
 
 fn cover_tile(
@@ -584,17 +691,19 @@ fn cover_tile(
     let id = ui.scope_id().with(("cover", entry.app_id));
     let response = widgets::tile(ui, id, rect, &entry.name);
     // Rises a little under the pointer.
-    let lift = ui.ctx().animate_bool(id.with("lift"), response.hovered()) * 4.0;
-    let raised = cover.translate(vec2(0.0, -lift));
+    let glow = widgets::glow(ui, &response);
+    let raised = cover.translate(vec2(0.0, -glow * 5.0));
     let color = tint(entry, response.hovered());
-    images.paint(ui, raised, &artwork(entry), RADIUS, color, &entry.name);
+    let zoom = glow * 0.07;
+    let look = (color, zoom);
+    paint_entry(ui, images, entry, raised, &artwork(entry), RADIUS, look);
     widgets::highlight(ui, &response, raised);
 
     let width = rect.width();
     let name_at = pos2(rect.left(), cover.bottom() + 6.0);
     widgets::text_line(ui, name_at, width, &entry.name, theme::strong(14.0), TEXT);
     let at = pos2(rect.left(), cover.bottom() + 25.0);
-    let color = if entry.update { theme::ACCENT } else { MUTED };
+    let color = if entry.update { theme::accent() } else { MUTED };
     widgets::text_line(ui, at, width, &detail(entry), theme::body(12.5), color);
 
     // The button must be registered after the tile to be on top of it.
@@ -608,4 +717,5 @@ fn cover_tile(
     if response.clicked() {
         state.show_app(entry.app_id);
     }
+    response.context_menu(|ui| quick_menu(ui, state, entry.app_id));
 }

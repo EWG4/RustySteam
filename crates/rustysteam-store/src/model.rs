@@ -57,6 +57,51 @@ pub struct AppPage {
     pub coming_soon: bool,
     pub metacritic: Option<u32>,
     pub screenshots: Vec<Screenshot>,
+    /// What the computer needs, for this system. One line per part.
+    pub requirements: Requirements,
+    pub languages: String,
+    /// Apps that extend this one.
+    pub dlc: Vec<u32>,
+    pub controller: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Requirements {
+    pub minimum: Vec<String>,
+    pub recommended: Vec<String>,
+}
+
+/// What players say about an app, and what goes with it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Extras {
+    /// `None` without any reviews.
+    pub score: Option<Score>,
+    pub reviews: Vec<Review>,
+    /// People in the game right now.
+    pub players: Option<u32>,
+    pub dlc: Vec<StoreItem>,
+    pub similar: Vec<StoreItem>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Score {
+    /// In Steam's words, such as `Very Positive`.
+    pub label: String,
+    pub total: u32,
+    pub positive_percent: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Review {
+    pub author: String,
+    /// Hash of the picture.
+    pub avatar: String,
+    pub text: String,
+    pub positive: bool,
+    /// Minutes played when it was written.
+    pub minutes: u32,
+    pub time: u64,
+    pub helpful: u32,
 }
 
 /// The store sends `[]` or `false` where an object is missing, so a value that does not fit
@@ -212,6 +257,13 @@ struct RawScore {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+struct RawRequirements {
+    minimum: String,
+    recommended: String,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 pub(crate) struct RawPage {
     name: String,
     header_image: String,
@@ -233,6 +285,18 @@ pub(crate) struct RawPage {
     metacritic: Option<RawScore>,
     #[serde(deserialize_with = "lenient")]
     screenshots: Vec<RawScreenshot>,
+    #[serde(deserialize_with = "lenient")]
+    pc_requirements: RawRequirements,
+    #[serde(deserialize_with = "lenient")]
+    mac_requirements: RawRequirements,
+    #[serde(deserialize_with = "lenient")]
+    linux_requirements: RawRequirements,
+    #[serde(deserialize_with = "lenient")]
+    supported_languages: String,
+    #[serde(deserialize_with = "lenient")]
+    dlc: Vec<u32>,
+    #[serde(deserialize_with = "lenient")]
+    controller_support: String,
 }
 
 pub(crate) fn page(id: u32, body: &[u8]) -> serde_json::Result<Option<AppPage>> {
@@ -250,6 +314,13 @@ pub(crate) fn page(id: u32, body: &[u8]) -> serde_json::Result<Option<AppPage>> 
         let mut seen = std::collections::HashSet::new();
         texts.retain(|text| seen.insert(text.clone()));
         texts
+    };
+    let requirements = if cfg!(target_os = "macos") {
+        raw.mac_requirements
+    } else if cfg!(target_os = "linux") {
+        raw.linux_requirements
+    } else {
+        raw.pc_requirements
     };
     Ok(Some(AppPage {
         id,
@@ -273,7 +344,115 @@ pub(crate) fn page(id: u32, body: &[u8]) -> serde_json::Result<Option<AppPage>> 
                 full: shot.path_full,
             })
             .collect(),
+        requirements: Requirements {
+            minimum: lines(&requirements.minimum),
+            recommended: lines(&requirements.recommended),
+        },
+        // An asterisk refers to a note after a line break.
+        languages: plain_text(
+            raw.supported_languages
+                .split("<br>")
+                .next()
+                .unwrap_or_default(),
+        )
+        .replace('*', ""),
+        dlc: raw.dlc,
+        controller: !raw.controller_support.is_empty(),
     }))
+}
+
+/// The entries of an HTML list, without the heading above it.
+fn lines(html: &str) -> Vec<String> {
+    let separated = html
+        .replace("<br", "\n<br")
+        .replace("<li", "\n<li")
+        .replace("<ul", "\n<ul");
+    let lines = separated.lines().map(plain_text);
+    lines
+        .filter(|line| !line.is_empty() && line != "Minimum:" && line != "Recommended:")
+        .collect()
+}
+
+/// Reviews with their summary, from the interface that the store's own pages use.
+pub(crate) fn reviews(body: &[u8]) -> serde_json::Result<(Option<Score>, Vec<Review>)> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Raw {
+        #[serde(deserialize_with = "lenient")]
+        query_summary: Summary,
+        #[serde(deserialize_with = "lenient")]
+        reviews: Vec<RawReview>,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Summary {
+        review_score_desc: String,
+        total_positive: u32,
+        total_reviews: u32,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct RawReview {
+        #[serde(deserialize_with = "lenient")]
+        author: Author,
+        review: String,
+        voted_up: bool,
+        #[serde(deserialize_with = "number")]
+        votes_up: u64,
+        #[serde(deserialize_with = "number")]
+        timestamp_created: u64,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Author {
+        personaname: String,
+        avatar: String,
+        playtime_at_review: u32,
+        playtime_forever: u32,
+    }
+    let raw: Raw = serde_json::from_slice(body)?;
+    let summary = raw.query_summary;
+    let score = (summary.total_reviews > 0).then(|| {
+        let positive = u64::from(summary.total_positive) * 100;
+        Score {
+            label: summary.review_score_desc,
+            total: summary.total_reviews,
+            positive_percent: (positive / u64::from(summary.total_reviews)).min(100) as u8,
+        }
+    });
+    let reviews = raw.reviews.into_iter().filter_map(|entry| {
+        let text = without_bbcode(&entry.review);
+        (!text.is_empty()).then(|| Review {
+            author: entry.author.personaname,
+            avatar: entry.author.avatar,
+            text,
+            positive: entry.voted_up,
+            minutes: match entry.author.playtime_at_review {
+                0 => entry.author.playtime_forever,
+                minutes => minutes,
+            },
+            time: entry.timestamp_created,
+            // The number is sometimes the result of an underflow at Steam.
+            helpful: u32::try_from(entry.votes_up).unwrap_or_default(),
+        })
+    });
+    Ok((score, reviews.collect()))
+}
+
+/// Players at this moment.
+pub(crate) fn players(body: &[u8]) -> serde_json::Result<Option<u32>> {
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Raw {
+        #[serde(deserialize_with = "lenient")]
+        response: Count,
+    }
+    #[derive(Deserialize, Default)]
+    #[serde(default)]
+    struct Count {
+        player_count: Option<u32>,
+    }
+    Ok(serde_json::from_slice::<Raw>(body)?.response.player_count)
 }
 
 /// Removes tags and resolves the entities the store uses.
@@ -385,16 +564,10 @@ pub(crate) fn listings(body: &[u8]) -> serde_json::Result<Vec<Listing>> {
     Ok(items.into_iter().filter_map(listing).collect())
 }
 
-/// App IDs in the order of a search result page. The page is HTML; only this attribute is read.
-pub(crate) fn result_ids(body: &[u8]) -> serde_json::Result<Vec<u32>> {
-    #[derive(Deserialize)]
-    struct Page {
-        #[serde(default)]
-        results_html: String,
-    }
-    let page: Page = serde_json::from_slice(body)?;
+/// App IDs in the order in which a page names them. Only this attribute of the HTML is read.
+pub(crate) fn ids_in(html: &str) -> Vec<u32> {
     let mut ids = Vec::new();
-    for part in page.results_html.split("data-ds-appid=\"").skip(1) {
+    for part in html.split("data-ds-appid=\"").skip(1) {
         // Bundles list several apps separated by commas.
         let digits: String = part.chars().take_while(char::is_ascii_digit).collect();
         if let Ok(id) = digits.parse()
@@ -403,7 +576,18 @@ pub(crate) fn result_ids(body: &[u8]) -> serde_json::Result<Vec<u32>> {
             ids.push(id);
         }
     }
-    Ok(ids)
+    ids
+}
+
+/// App IDs of a search result page.
+pub(crate) fn result_ids(body: &[u8]) -> serde_json::Result<Vec<u32>> {
+    #[derive(Deserialize)]
+    struct Page {
+        #[serde(default)]
+        results_html: String,
+    }
+    let page: Page = serde_json::from_slice(body)?;
+    Ok(ids_in(&page.results_html))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -536,9 +720,8 @@ pub(crate) fn news(app_id: u32, body: &[u8]) -> serde_json::Result<Vec<NewsItem>
     Ok(raw.events.into_iter().filter_map(item).collect())
 }
 
-/// The first sentences of an announcement, without its BBCode.
-fn excerpt(body: &str) -> String {
-    const LENGTH: usize = 220;
+/// Text without anything in square brackets.
+fn without_bbcode(body: &str) -> String {
     let mut text = String::new();
     let mut depth = 0usize;
     for c in body.chars() {
@@ -552,7 +735,13 @@ fn excerpt(body: &str) -> String {
             _ => {}
         }
     }
-    let text = plain_text(&text);
+    plain_text(&text)
+}
+
+/// The first sentences of an announcement.
+fn excerpt(body: &str) -> String {
+    const LENGTH: usize = 220;
+    let text = without_bbcode(body);
     // Pictures are written as an address with a placeholder.
     let words = text
         .split_whitespace()
@@ -588,6 +777,32 @@ mod tests {
             (80, Some("$9.99"))
         );
         assert!(page.publishers.is_empty() && page.release_date.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn requirements_are_listed_by_line() {
+        let html = "<strong>Minimum:</strong><br><ul class=\"bb_ul\"><li><strong>Memory:</strong> \
+                    2 GB RAM<br></li><li><strong>Storage:</strong> 500 MB</li></ul>";
+        assert_eq!(lines(html), ["Memory: 2 GB RAM", "Storage: 500 MB"]);
+        assert!(lines("").is_empty());
+    }
+
+    #[test]
+    fn reviews_are_summed_up() -> serde_json::Result<()> {
+        let (score, found) = reviews(
+            br#"{"query_summary": {"review_score_desc": "Very Positive", "total_positive": 9, "total_reviews": 10},
+                "reviews": [{"author": {"personaname": "A", "playtime_forever": 90}, "review": "[b]Good[/b]",
+                  "voted_up": true, "votes_up": 18446744073709551615, "timestamp_created": 5}, {"review": ""}]}"#,
+        )?;
+        assert_eq!(score.unwrap().positive_percent, 90);
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            (found[0].text.as_str(), found[0].minutes, found[0].helpful),
+            ("Good", 90, 0)
+        );
+        assert!(reviews(b"{}")?.0.is_none());
+        assert_eq!(players(br#"{"response": {"player_count": 7}}"#)?, Some(7));
         Ok(())
     }
 

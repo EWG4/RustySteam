@@ -5,7 +5,7 @@ use eframe::egui::{
     Stroke, TextStyle, vec2,
 };
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(15, 20, 28);
 pub const SIDEBAR: Color32 = Color32::from_rgb(11, 15, 21);
@@ -14,9 +14,6 @@ pub const RAISED: Color32 = Color32::from_rgb(35, 45, 60);
 pub const HOVERED: Color32 = Color32::from_rgb(46, 58, 77);
 pub const TEXT: Color32 = Color32::from_rgb(232, 237, 244);
 pub const MUTED: Color32 = Color32::from_rgb(152, 165, 184);
-pub const ACCENT: Color32 = Color32::from_rgb(72, 176, 240);
-/// Fill behind white text.
-pub const ACCENT_FILL: Color32 = Color32::from_rgb(26, 112, 170);
 pub const PLAY: Color32 = Color32::from_rgb(45, 134, 74);
 pub const GOOD: Color32 = Color32::from_rgb(104, 200, 136);
 pub const WARNING: Color32 = Color32::from_rgb(232, 178, 88);
@@ -24,6 +21,75 @@ pub const BAD: Color32 = Color32::from_rgb(240, 120, 112);
 pub const IN_GAME: Color32 = Color32::from_rgb(166, 210, 84);
 
 pub const RADIUS: u8 = 10;
+
+/// Colours to choose from: name, highlights, and the fill behind white text.
+pub const ACCENTS: [(&str, Color32, Color32); 6] = [
+    (
+        "Blue",
+        Color32::from_rgb(72, 176, 240),
+        Color32::from_rgb(26, 112, 170),
+    ),
+    (
+        "Violet",
+        Color32::from_rgb(172, 146, 250),
+        Color32::from_rgb(102, 78, 188),
+    ),
+    (
+        "Teal",
+        Color32::from_rgb(70, 204, 190),
+        Color32::from_rgb(18, 118, 110),
+    ),
+    (
+        "Orange",
+        Color32::from_rgb(246, 158, 92),
+        Color32::from_rgb(172, 82, 26),
+    ),
+    (
+        "Pink",
+        Color32::from_rgb(242, 134, 186),
+        Color32::from_rgb(168, 56, 110),
+    ),
+    (
+        "Green",
+        Color32::from_rgb(126, 206, 116),
+        Color32::from_rgb(48, 120, 48),
+    ),
+];
+
+static ACCENT: AtomicUsize = AtomicUsize::new(0);
+static MOTION: AtomicBool = AtomicBool::new(true);
+
+/// The colour of highlights.
+pub fn accent() -> Color32 {
+    ACCENTS[ACCENT.load(Ordering::Relaxed) % ACCENTS.len()].1
+}
+
+/// Fill behind white text.
+pub fn accent_fill() -> Color32 {
+    ACCENTS[ACCENT.load(Ordering::Relaxed) % ACCENTS.len()].2
+}
+
+/// Whether things may move.
+pub fn motion() -> bool {
+    MOTION.load(Ordering::Relaxed)
+}
+
+/// Applies the colour and whether things may move.
+pub fn set_appearance(context: &egui::Context, accent: usize, motion: bool) {
+    ACCENT.store(accent, Ordering::Relaxed);
+    MOTION.store(motion, Ordering::Relaxed);
+    context.all_styles_mut(|style| {
+        style.animation_time = if motion { 0.14 } else { 0.0 };
+        colors(&mut style.visuals);
+    });
+}
+
+fn colors(visuals: &mut egui::Visuals) {
+    visuals.selection.bg_fill = accent_fill();
+    visuals.widgets.active.bg_fill = accent_fill();
+    visuals.widgets.active.weak_bg_fill = accent_fill();
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, accent());
+}
 
 /// Family for headings and names.
 fn strong_family() -> FontFamily {
@@ -172,7 +238,7 @@ pub fn apply(context: &egui::Context) {
         visuals.extreme_bg_color = SIDEBAR;
         visuals.override_text_color = None;
         visuals.weak_text_color = Some(MUTED);
-        visuals.selection.bg_fill = ACCENT_FILL;
+        visuals.selection.bg_fill = accent_fill();
         visuals.selection.stroke = Stroke::new(1.0, TEXT);
         let radius = CornerRadius::same(8);
         let widgets = &mut visuals.widgets;
@@ -180,7 +246,7 @@ pub fn apply(context: &egui::Context) {
             (&mut widgets.noninteractive, SURFACE),
             (&mut widgets.inactive, RAISED),
             (&mut widgets.hovered, HOVERED),
-            (&mut widgets.active, ACCENT_FILL),
+            (&mut widgets.active, accent_fill()),
             (&mut widgets.open, RAISED),
         ] {
             widget.bg_fill = fill;
@@ -193,7 +259,7 @@ pub fn apply(context: &egui::Context) {
         // The boxes of check marks; buttons use the weak fill.
         widgets.inactive.bg_fill = Color32::from_rgb(66, 82, 106);
         widgets.noninteractive.bg_stroke = Stroke::new(1.0, RAISED);
-        widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
+        widgets.hovered.bg_stroke = Stroke::new(1.0, accent());
     });
 }
 
