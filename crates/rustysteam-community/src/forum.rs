@@ -168,8 +168,16 @@ pub async fn topics(web: &WebClient, app_id: u32, page: u32) -> Result<Vec<Topic
     let page = page.max(1).to_string();
     let query = [("fp", page.as_str()), ("l", "english")];
     let body = web.get(&url, &query, MAX_PAGE).await?;
-    let parse = move || parse_topics(&String::from_utf8_lossy(&body));
-    Ok(tokio::task::spawn_blocking(parse).await?)
+    let parse = move || {
+        let page = String::from_utf8_lossy(&body);
+        let topics = parse_topics(&page);
+        // Steam asks first, depending on the preferences of the visitor.
+        if topics.is_empty() && page.contains("mature_content") {
+            return Err(CommunityError::NeedsConsent);
+        }
+        Ok(topics)
+    };
+    tokio::task::spawn_blocking(parse).await?
 }
 
 /// Whether `path` is that of a topic.

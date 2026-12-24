@@ -1,6 +1,7 @@
 //! What belongs to the signed-in account.
 
-use crate::error::Result;
+use crate::error::{CommunityError, Result};
+use crate::web::{WebClient, WebLogin};
 use rustysteam_proto::messages::steammessages_econ_steamclient::{
     CEcon_Asset, CEcon_GetInventoryItemsWithDescriptions_Request, CEconItem_Description,
 };
@@ -15,12 +16,12 @@ use rustysteam_proto::messages::steammessages_player_steamclient::{
 use rustysteam_proto::protobuf::Message;
 use rustysteam_proto::raw::Fields;
 use rustysteam_proto::{CmSession, methods};
+use serde_json::Value;
 use std::collections::HashMap;
 
 methods! {
     GetNotifications = "SteamNotification.GetSteamNotifications#1";
     MarkRead = "SteamNotification.MarkNotificationsRead#1";
-    GetTradeOffers = "Econ.GetTradeOffers#1";
     GetPoints = "LoyaltyRewards.GetSummary#1";
     QueryRewards = "LoyaltyRewards.QueryRewardItems#1";
 }
@@ -247,48 +248,75 @@ fn offer_state(state: u64) -> &'static str {
 }
 
 /// Trade offers that are still open.
-pub async fn trade_offers(session: &CmSession) -> Result<Vec<TradeOffer>> {
-    let request = Fields::default()
-        .with_number(1, true)
-        .with_number(2, true)
-        .with_number(3, true)
-        .with_text(4, "english")
-        .with_number(6, true);
-    Ok(offers(&session.call_raw::<GetTradeOffers>(request).await?))
+pub async fn trade_offers(web: &WebClient, login: &WebLogin) -> Result<Vec<TradeOffer>> {
+    const MAX_ANSWER: usize = 16 << 20;
+    let query = [
+        ("get_sent_offers", "1"),
+        ("get_received_offers", "1"),
+        ("get_descriptions", "1"),
+        ("active_only", "1"),
+        ("language", "english"),
+    ];
+    let method = "IEconService/GetTradeOffers/v1";
+    let body = web.api(login, method, &query, MAX_ANSWER).await?;
+    let answer: Value = serde_json::from_slice(&body)
+        .map_err(|_| CommunityError::Response("the trade offers cannot be read"))?;
+    Ok(offers(&answer["response"]))
 }
 
-fn offers(response: &Fields) -> Vec<TradeOffer> {
-    let descriptions = response.all_bytes(3);
-    let descriptions = index(
-        descriptions
-            .filter_map(|bytes| CEconItem_Description::parse_from_bytes(bytes).ok())
-            .collect(),
-    );
-    let items = |offer: &Fields, field| -> Vec<Item> {
-        let assets = offer.all_bytes(field);
-        assets
-            .filter_map(|bytes| CEcon_Asset::parse_from_bytes(bytes).ok())
-            .map(|asset| item(&asset, &descriptions))
-            .collect()
+/// Large numbers come as text.
+fn number(value: &Value) -> u64 {
+    let text = || value.as_str().and_then(|text| text.parse().ok());
+    value.as_u64().or_else(text).unwrap_or_default()
+}
+
+fn offers(response: &Value) -> Vec<TradeOffer> {
+    let list = |value: &Value| value.as_array().cloned().unwrap_or_default();
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_owned();
+    let flag = |value: &Value| value.as_bool().unwrap_or(number(value) != 0);
+    let descriptions = list(&response["descriptions"]);
+    let descriptions = descriptions.into_iter().map(|entry| CEconItem_Description {
+        classid: Some(number(&entry["classid"])),
+        instanceid: Some(number(&entry["instanceid"])),
+        name: Some(text(&entry["name"])),
+        type_: Some(text(&entry["type"])),
+        name_color: Some(text(&entry["name_color"])),
+        icon_url: Some(text(&entry["icon_url"])),
+        market_hash_name: Some(text(&entry["market_hash_name"])),
+        tradable: Some(flag(&entry["tradable"])),
+        marketable: Some(flag(&entry["marketable"])),
+        ..Default::default()
+    });
+    let descriptions = index(descriptions.collect());
+    let items = |value: &Value| -> Vec<Item> {
+        let assets = list(value).into_iter().map(|asset| CEcon_Asset {
+            appid: u32::try_from(number(&asset["appid"])).ok(),
+            assetid: Some(number(&asset["assetid"])),
+            classid: Some(number(&asset["classid"])),
+            instanceid: Some(number(&asset["instanceid"])),
+            amount: i64::try_from(number(&asset["amount"])).ok(),
+            ..Default::default()
+        });
+        assets.map(|asset| item(&asset, &descriptions)).collect()
     };
-    let read = |field, sent| {
-        response
-            .messages(field)
+    let read = |field: &str, sent| {
+        let offers = list(&response[field]).into_iter();
+        offers
             .map(|offer| TradeOffer {
-                id: offer.number(1),
-                partner: steam_id(offer.number(2) as u32),
-                message: offer.text(3),
+                id: number(&offer["tradeofferid"]),
+                partner: steam_id(number(&offer["accountid_other"]) as u32),
+                message: text(&offer["message"]),
                 sent,
-                created: offer.number(9),
-                expires: offer.number(4),
-                state: offer_state(offer.number(5)),
-                give: items(&offer, 6),
-                receive: items(&offer, 7),
+                created: number(&offer["time_created"]),
+                expires: number(&offer["expiration_time"]),
+                state: offer_state(number(&offer["trade_offer_state"])),
+                give: items(&offer["items_to_give"]),
+                receive: items(&offer["items_to_receive"]),
             })
             .collect::<Vec<_>>()
     };
-    let mut offers = read(2, false);
-    offers.extend(read(1, true));
+    let mut offers = read("trade_offers_received", false);
+    offers.extend(read("trade_offers_sent", true));
     offers
 }
 
@@ -564,32 +592,16 @@ mod tests {
 
     #[test]
     fn offers_get_their_items() {
-        let description = CEconItem_Description {
-            classid: Some(5),
-            instanceid: Some(0),
-            name: Some("Hat".into()),
-            icon_url: Some("abc".into()),
-            tradable: Some(true),
-            ..Default::default()
-        };
-        let asset = |class| CEcon_Asset {
-            appid: Some(440),
-            assetid: Some(9),
-            classid: Some(class),
-            instanceid: Some(0),
-            ..Default::default()
-        };
-        let offer = Fields::default()
-            .with_number(1, 77_u32)
-            .with_number(2, 1_u32)
-            .with_text(3, "hi")
-            .with_number(5, 2_u32)
-            .with_bytes(6, asset(5).write_to_bytes().unwrap())
-            .with_bytes(7, asset(6).write_to_bytes().unwrap());
-        let response = Fields::default()
-            .with_message(2, &offer)
-            .with_bytes(3, description.write_to_bytes().unwrap());
-        let offers = offers(&response);
+        let answer = serde_json::json!({
+            "trade_offers_received": [{
+                "tradeofferid": "77", "accountid_other": 1, "message": "hi",
+                "trade_offer_state": 2, "time_created": 5,
+                "items_to_give": [{ "appid": 440, "assetid": "9", "classid": "5", "instanceid": "0", "amount": "1" }],
+                "items_to_receive": [{ "appid": 440, "assetid": "8", "classid": "6", "instanceid": "0", "amount": "3" }],
+            }],
+            "descriptions": [{ "classid": "5", "instanceid": "0", "name": "Hat", "tradable": true }],
+        });
+        let offers = offers(&answer);
         assert_eq!(offers.len(), 1);
         assert_eq!(
             (offers[0].id, offers[0].state, offers[0].sent),
@@ -597,10 +609,12 @@ mod tests {
         );
         assert_eq!(offers[0].partner, ACCOUNT_BASE + 1);
         assert_eq!(
-            (offers[0].give[0].name.as_str(), offers[0].give[0].amount),
-            ("Hat", 1)
+            (offers[0].give[0].name.as_str(), offers[0].give[0].tradable),
+            ("Hat", true)
         );
-        assert_eq!(offers[0].receive[0].name, "Unknown item");
+        let unknown = &offers[0].receive[0];
+        assert_eq!((unknown.name.as_str(), unknown.amount), ("Unknown item", 3));
+        assert!(super::offers(&serde_json::Value::Null).is_empty());
     }
 
     #[test]

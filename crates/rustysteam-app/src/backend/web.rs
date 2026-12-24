@@ -48,6 +48,24 @@ pub enum WebPage {
 }
 
 impl WebPage {
+    /// A page that needs nothing but its name.
+    pub fn from_name(name: &str) -> Option<Self> {
+        Some(match name {
+            "profile" => Self::Profile,
+            "badges" => Self::Badges,
+            "inventory" => Self::Inventory,
+            "trades" => Self::TradeOffers,
+            "market" => Self::Market,
+            "points" => Self::Points,
+            "notifications" => Self::Notifications,
+            "chat" => Self::Chat,
+            "family" => Self::Family,
+            "cloud" => Self::Cloud,
+            "community" => Self::Community,
+            _ => return None,
+        })
+    }
+
     /// Whether money can be spent there. These always open in the user's own browser.
     pub fn is_payment(&self) -> bool {
         matches!(self, Self::App(_) | Self::Cart | Self::Wallet)

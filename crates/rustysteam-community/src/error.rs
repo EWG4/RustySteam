@@ -11,10 +11,16 @@ pub enum CommunityError {
     Protocol(#[from] ProtoError),
 
     #[error("could not reach Steam's website: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(reqwest::Error),
+
+    #[error("Steam limits how often this can be asked. Wait a minute and try again")]
+    TooOften,
 
     #[error("Steam's website answered with status {0}")]
     Status(u16),
+
+    #[error("Steam wants you to confirm that you want to see this. Open the page on the website")]
+    NeedsConsent,
 
     #[error("the response is larger than expected")]
     TooLarge,
@@ -35,5 +41,12 @@ pub enum CommunityError {
 impl From<NetworkError> for CommunityError {
     fn from(error: NetworkError) -> Self {
         Self::Protocol(error.into())
+    }
+}
+
+/// Addresses can contain a token, so they are never part of a message.
+impl From<reqwest::Error> for CommunityError {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
     }
 }

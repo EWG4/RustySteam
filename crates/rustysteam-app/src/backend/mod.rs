@@ -611,10 +611,10 @@ impl Actor {
             }
             Command::PrepareWeb(page) => self.prepare_web(&page).await,
             Command::Community(query) => {
-                community::look_up(self.cm(), self.community.clone(), query, self.ui.clone());
+                community::look_up(self.asker(), query, self.ui.clone());
             }
             Command::CommunityAction(action) => {
-                community::act(self.cm(), self.community.clone(), action, self.ui.clone());
+                community::act(self.asker(), action, self.ui.clone());
             }
             Command::FindInstallers { app_id, folder } => {
                 let ui = self.ui.clone();
@@ -952,6 +952,14 @@ impl Actor {
     fn cm(&self) -> Option<CmSession> {
         let account = self.account.as_ref()?;
         account.session.borrow().clone()
+    }
+
+    fn asker(&self) -> community::Asker {
+        community::Asker {
+            session: self.cm(),
+            stored: self.session.clone(),
+            web: self.community.clone(),
+        }
     }
 
     /// Signs the account in to a page inside the window. The token comes over the connection to

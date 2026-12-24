@@ -3,16 +3,12 @@
 //! Only reads: saves are copied to a folder of the user's choice, never written back.
 
 use crate::error::{CommunityError, Result};
-use crate::web::{WebClient, read};
-use rustysteam_proto::messages::steammessages_cloud_steamclient::{
-    CCloud_ClientFileDownload_Request, CCloud_EnumerateUserApps_Request,
-    CCloud_EnumerateUserFiles_Request,
-};
+use crate::web::{WebClient, WebLogin};
 use rustysteam_proto::raw::Fields;
 use rustysteam_proto::{CmSession, methods};
+use scraper::{Html, Selector};
 use serde::Deserialize;
 use std::fs;
-use std::io::{Cursor, Read};
 use std::path::{Component, Path, PathBuf};
 
 methods! {
@@ -24,50 +20,153 @@ const MAX_FILE: usize = 1 << 30;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CloudApp {
     pub id: u32,
+    pub name: String,
     pub files: u32,
     pub size: u64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CloudFile {
     pub name: String,
     pub size: u64,
-    pub time: u64,
+    /// When the file was stored, as text.
+    pub written: String,
+    /// Whoever knows this address can download the file.
+    url: String,
+}
+
+impl std::fmt::Debug for CloudFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CloudFile")
+            .field("name", &self.name)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
+    }
+}
+
+const PAGE: &str = "https://store.steampowered.com/account/remotestorage";
+const MAX_PAGE: usize = 16 << 20;
+
+/// `1.5 MB` as a number of bytes.
+fn size(text: &str) -> u64 {
+    let text = text.trim().replace(',', "");
+    let split = text.find(|c: char| !c.is_ascii_digit() && c != '.');
+    let (number, unit) = text.split_at(split.unwrap_or(text.len()));
+    let factor = match unit.trim().to_ascii_uppercase().as_str() {
+        "KB" => 1e3,
+        "MB" => 1e6,
+        "GB" => 1e9,
+        _ => 1.0,
+    };
+    (number.parse::<f64>().unwrap_or_default() * factor) as u64
+}
+
+/// The cells of each row of the tables in a page, and the addresses of the links in it.
+fn rows(page: &str) -> Vec<(Vec<String>, Vec<String>)> {
+    let page = Html::parse_document(page);
+    let (Ok(row), Ok(cell), Ok(link)) = (
+        Selector::parse("table tr"),
+        Selector::parse("td"),
+        Selector::parse("a[href]"),
+    ) else {
+        return Vec::new();
+    };
+    page.select(&row)
+        .map(|row| {
+            let cells = row.select(&cell).map(|cell| {
+                let text: String = cell.text().collect();
+                text.split_whitespace().collect::<Vec<_>>().join(" ")
+            });
+            let links = row.select(&link).filter_map(|link| link.attr("href"));
+            (cells.collect(), links.map(str::to_owned).collect())
+        })
+        .collect()
+}
+
+fn parse_apps(page: &str) -> Vec<CloudApp> {
+    let app = |(cells, links): (Vec<String>, Vec<String>)| {
+        let id = links.iter().find_map(|link| {
+            let id = link.split("appid=").nth(1)?;
+            id.split('&').next()?.parse().ok()
+        })?;
+        let [name, files, bytes, ..] = &cells[..] else {
+            return None;
+        };
+        Some(CloudApp {
+            id,
+            name: name.clone(),
+            files: files.replace(',', "").parse().unwrap_or_default(),
+            size: size(bytes),
+        })
+    };
+    rows(page).into_iter().filter_map(app).collect()
+}
+
+fn parse_files(page: &str) -> Vec<CloudFile> {
+    let file = |(cells, links): (Vec<String>, Vec<String>)| {
+        let [folder, name, bytes, written, ..] = &cells[..] else {
+            return None;
+        };
+        let name = match folder.as_str() {
+            "" => name.clone(),
+            folder => format!("{folder}/{name}"),
+        };
+        Some(CloudFile {
+            name,
+            size: size(bytes),
+            written: written.clone(),
+            url: links
+                .into_iter()
+                .find(|link| link.starts_with("https://"))?,
+        })
+    };
+    rows(page).into_iter().filter_map(file).collect()
+}
+
+async fn page(
+    web: &WebClient,
+    login: &WebLogin,
+    path: &str,
+    query: &[(&str, &str)],
+) -> Result<String> {
+    let body = web
+        .get_own(login, &format!("{PAGE}{path}"), query, MAX_PAGE)
+        .await?;
+    let page = String::from_utf8_lossy(&body).into_owned();
+    if !page.contains("remotestorage") {
+        return Err(CommunityError::Response(
+            "the page of the cloud looks different",
+        ));
+    }
+    Ok(page)
 }
 
 /// Apps that have files in the cloud.
-pub async fn apps(session: &CmSession) -> Result<Vec<CloudApp>> {
-    let request = CCloud_EnumerateUserApps_Request::default();
-    let response = session.call(request).await?;
-    let apps = response.apps.iter().map(|app| CloudApp {
-        id: app.appid(),
-        files: u32::try_from(app.totalcount()).unwrap_or_default(),
-        size: u64::try_from(app.totalsize()).unwrap_or_default(),
-    });
-    let mut apps: Vec<_> = apps.filter(|app| app.files > 0).collect();
+pub async fn apps(web: &WebClient, login: &WebLogin) -> Result<Vec<CloudApp>> {
+    let page = page(web, login, "/", &[("l", "english")]).await?;
+    let mut apps = parse_apps(&page);
     apps.sort_by_key(|app| std::cmp::Reverse(app.size));
     Ok(apps)
 }
 
-pub async fn files(session: &CmSession, app_id: u32) -> Result<Vec<CloudFile>> {
-    const COUNT: u32 = 500;
-    let mut files = Vec::new();
+pub async fn files(web: &WebClient, login: &WebLogin, app_id: u32) -> Result<Vec<CloudFile>> {
+    /// Rows per page.
+    const COUNT: usize = 50;
+    let app_id = app_id.to_string();
+    let mut files: Vec<CloudFile> = Vec::new();
     loop {
-        let request = CCloud_EnumerateUserFiles_Request {
-            appid: Some(app_id),
-            extended_details: Some(false),
-            count: Some(COUNT),
-            start_index: u32::try_from(files.len()).ok(),
-            ..Default::default()
-        };
-        let response = session.call(request).await?;
-        let received = response.files.len();
-        files.extend(response.files.iter().map(|file| CloudFile {
-            name: file.filename().to_owned(),
-            size: file.file_size().into(),
-            time: file.timestamp(),
-        }));
-        if received == 0 || files.len() >= response.total_files() as usize {
+        let index = files.len().to_string();
+        let query = [
+            ("appid", app_id.as_str()),
+            ("index", index.as_str()),
+            ("l", "english"),
+        ];
+        let page = page(web, login, "app/", &query).await?;
+        let found = parse_files(&page);
+        let new = found.iter().filter(|file| !files.contains(file)).count();
+        files.extend(found);
+        if new < COUNT {
+            files.dedup();
             return Ok(files);
         }
     }
@@ -100,32 +199,11 @@ fn local_path(name: &str) -> Option<PathBuf> {
     (path != PathBuf::new()).then_some(path)
 }
 
-/// Some files are packed in a ZIP archive with a single entry.
-fn unpack(data: Vec<u8>, size: u64) -> Result<Vec<u8>> {
-    if !data.starts_with(b"PK\x03\x04") || data.len() as u64 == size {
-        return Ok(data);
-    }
-    let damaged = || CommunityError::Response("a cloud file is damaged");
-    let mut archive = zip::ZipArchive::new(Cursor::new(data)).map_err(|_| damaged())?;
-    let entry = archive.by_index(0).map_err(|_| damaged())?;
-    let mut plain = Vec::new();
-    // One byte more, to notice when there is too much.
-    let limit = size.min(MAX_FILE as u64) + 1;
-    entry
-        .take(limit)
-        .read_to_end(&mut plain)
-        .map_err(|_| damaged())?;
-    if plain.len() as u64 != size {
-        return Err(damaged());
-    }
-    Ok(plain)
-}
-
 /// Copies all cloud files of an app into `folder`, which must not exist yet. Returns how many
 /// were copied.
 pub async fn download(
-    session: &CmSession,
     web: &WebClient,
+    login: &WebLogin,
     app_id: u32,
     folder: &Path,
 ) -> Result<usize> {
@@ -133,7 +211,7 @@ pub async fn download(
         let path = path.to_owned();
         move |source| CommunityError::Io { path, source }
     };
-    let files = files(session, app_id).await?;
+    let files = files(web, login, app_id).await?;
     if let Some(parent) = folder.parent() {
         fs::create_dir_all(parent).map_err(io(parent))?;
     }
@@ -143,23 +221,8 @@ pub async fn download(
         let Some(relative) = local_path(&file.name) else {
             continue;
         };
-        let request = CCloud_ClientFileDownload_Request {
-            appid: Some(app_id),
-            filename: Some(file.name.clone()),
-            realm: Some(1),
-            ..Default::default()
-        };
-        let source = session.call(request).await?;
-        if source.encrypted() || source.url_host().is_empty() {
-            continue;
-        }
-        let url = format!("https://{}{}", source.url_host(), source.url_path());
-        let mut request = web.http.get(url);
-        for header in &source.request_headers {
-            request = request.header(header.name(), header.value());
-        }
-        let data = read(request.send().await?, MAX_FILE).await?;
-        let data = unpack(data, source.raw_file_size().into())?;
+        // The address itself allows the download, so no login goes along.
+        let data = web.get(&file.url, &[], MAX_FILE).await?;
         let path = folder.join(relative);
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(io(parent))?;
@@ -243,18 +306,28 @@ mod tests {
     }
 
     #[test]
-    fn packed_files_are_unpacked() {
-        use std::io::Write;
-        let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
-        writer
-            .start_file("z", zip::write::SimpleFileOptions::default())
-            .unwrap();
-        writer.write_all(b"save game").unwrap();
-        let packed = writer.finish().unwrap().into_inner();
-        assert_eq!(unpack(packed.clone(), 9).unwrap(), b"save game");
-        assert!(unpack(packed.clone(), 5).is_err(), "too long");
-        assert_eq!(unpack(packed.clone(), packed.len() as u64).unwrap(), packed);
-        assert_eq!(unpack(b"plain".to_vec(), 5).unwrap(), b"plain");
+    fn the_pages_of_the_cloud_are_read() {
+        let page = r#"<table class="accountTable"><thead><tr><th>Game</th></tr></thead><tbody>
+            <tr><td> Stardew  Valley </td><td>1,006</td><td>3.2 MB</td>
+              <td><a href="https://store.steampowered.com/account/remotestorageapp/?appid=413150">Show</a></td></tr>
+            </tbody></table>"#;
+        let expected = CloudApp {
+            id: 413150,
+            name: "Stardew Valley".into(),
+            files: 1006,
+            size: 3_200_000,
+        };
+        assert_eq!(parse_apps(page), [expected]);
+        let page = r#"<table><tr><td>%AppData%</td><td>a/save.xml</td><td>12.5 KB</td><td>1 Jan @ 1:00pm</td>
+              <td><a href="https://cloud.example/x?sig=secret">Download</a></td></tr>
+            <tr><td></td><td>gone.xml</td><td>1 B</td><td>now</td><td></td></tr></table>"#;
+        let files = parse_files(page);
+        assert_eq!(files.len(), 1);
+        assert_eq!(
+            (files[0].name.as_str(), files[0].size),
+            ("%AppData%/a/save.xml", 12_500)
+        );
+        assert!(!format!("{files:?}").contains("secret"));
     }
 
     #[test]

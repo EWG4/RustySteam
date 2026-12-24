@@ -15,6 +15,7 @@ use eframe::egui::{
 use rustysteam_app::backend::{Action, Answer, Query, WebPage};
 use rustysteam_community::account::{Item, REWARD_KINDS, TradeOffer};
 use rustysteam_community::files::{FileKind, FileOrder, PublishedFile};
+use rustysteam_community::market;
 use rustysteam_store::Artwork;
 use std::rc::Rc;
 
@@ -155,10 +156,38 @@ impl Default for CommunityView {
 }
 
 impl CommunityView {
+    /// Opens a section by its name, or that of a game. Returns whether it exists.
+    pub fn go(&mut self, state: &mut State, name: &str, app_id: Option<u32>) -> bool {
+        let matches = |label: &str| {
+            let label = label.to_lowercase();
+            label.split(' ').any(|word| word == name)
+        };
+        if let Some(app_id) = app_id {
+            let found = HubSection::ALL.iter().find(|(_, label)| matches(label));
+            if let Some((section, _)) = found {
+                state.hub = Some((app_id, *section));
+            }
+            return found.is_some();
+        }
+        let found = Section::ALL.iter().find(|(_, label)| matches(label));
+        if let Some((section, _)) = found {
+            self.open_section(*section);
+        }
+        found.is_some()
+    }
+
+    fn open_section(&mut self, section: Section) {
+        self.section = section;
+        self.page = 1;
+        self.detail = None;
+        self.item = None;
+    }
+
     pub fn show(&mut self, ui: &mut Ui, state: &mut State, images: &mut Images) {
         if let Some((app_id, section)) = state.hub.take() {
             self.section = Section::Hub;
             self.open_hub(app_id, section);
+            state.look_up_names(vec![app_id]);
         }
         egui::Panel::left("community sections")
             .exact_size(MENU_WIDTH)
@@ -199,10 +228,7 @@ impl CommunityView {
                 _ => 0,
             };
             if menu_item(ui, label, self.section == section, count) {
-                self.section = section;
-                self.page = 1;
-                self.detail = None;
-                self.item = None;
+                self.open_section(section);
             }
         }
     }
@@ -315,7 +341,6 @@ impl CommunityView {
             let field = widgets::search_field(ui, &mut self.market_search, hint, 320.0);
             if field.lost_focus() && self.market_search != self.market_term {
                 self.market_term = self.market_search.clone();
-                self.page = 1;
             }
             let games = [(None, "All games")].into_iter().chain(
                 INVENTORIES
@@ -327,10 +352,7 @@ impl CommunityView {
                 .selected_text(chosen.map_or("All games", |(_, name)| name))
                 .show_ui(ui, |ui| {
                     for (app_id, name) in games {
-                        let choice = ui.selectable_value(&mut self.market_app, app_id, name);
-                        if choice.clicked() {
-                            self.page = 1;
-                        }
+                        ui.selectable_value(&mut self.market_app, app_id, name);
                     }
                 });
             ui.label(theme::muted("Prices in US dollars"));
@@ -339,7 +361,6 @@ impl CommunityView {
         let query = Query::Market {
             term: self.market_term.clone(),
             app_id: self.market_app,
-            page: self.page,
         };
         let Some(answer) = remote(ui, state, &query) else {
             return;
@@ -347,15 +368,16 @@ impl CommunityView {
         let Answer::Market(items) = answer.as_ref() else {
             return;
         };
-        if let Some(forward) = pager(ui, self.page, None, self.page > 1, !items.is_empty()) {
-            turn(&mut self.page, forward);
+        if items.len() >= market::MAX_RESULTS && !self.market_term.trim().is_empty() {
+            let text = "These are the first 100 results. A longer name finds the others.";
+            ui.label(theme::muted(text).size(12.5));
         }
         if items.is_empty() {
             widgets::empty_state(ui, Icon::Search, "Nothing found", "Try another name.");
             return;
         }
         ScrollArea::vertical()
-            .id_salt(("market", self.page))
+            .id_salt("market")
             .auto_shrink(false)
             .show(ui, |ui| {
                 for item in items {
@@ -737,7 +759,7 @@ impl CommunityView {
         }
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for app in apps {
-                let name = state.name_of(app.id);
+                let name = app.name.clone();
                 let picture = format!(
                     "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/{}/header.jpg",
                     app.id
@@ -780,11 +802,8 @@ impl CommunityView {
                 ui.horizontal(|ui| {
                     ui.add(Label::new(&file.name).truncate());
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        let age = format_age(file.time);
-                        ui.label(theme::muted(format!(
-                            "{}  ·  {age}",
-                            format_bytes(file.size)
-                        )));
+                        let size = format_bytes(file.size);
+                        ui.label(theme::muted(format!("{size}  ·  {}", file.written)));
                     });
                 });
             }
@@ -1567,6 +1586,25 @@ mod tests {
         assert_eq!(color("b0c3d9"), Color32::from_rgb(0xb0, 0xc3, 0xd9));
         assert_eq!(color("nonsense"), TEXT);
         assert_ne!(color("000000"), Color32::BLACK);
+    }
+
+    #[test]
+    fn sections_are_found_by_name() {
+        let mut state = State::new(Default::default(), Default::default());
+        let mut view = CommunityView::default();
+        for (name, section) in [
+            ("points", Section::Points),
+            ("hubs", Section::Hub),
+            ("cloud", Section::Cloud),
+            ("family", Section::Family),
+            ("offers", Section::Trades),
+        ] {
+            assert!(view.go(&mut state, name, None), "{name}");
+            assert!(view.section == section);
+        }
+        assert!(view.go(&mut state, "guides", Some(620)));
+        assert_eq!(state.hub, Some((620, HubSection::Guides)));
+        assert!(!view.go(&mut state, "nothing", None));
     }
 
     #[test]

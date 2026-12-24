@@ -174,31 +174,27 @@ fn results(page: &str) -> Vec<MarketItem> {
     items
 }
 
-/// Searches the market, optionally only for items of one app.
-pub async fn search(
-    web: &WebClient,
-    term: &str,
-    app_id: Option<u32>,
-    page: u32,
-) -> Result<Vec<MarketItem>> {
-    let page = page.max(1).to_string();
+/// The most results Steam returns. There are no further pages.
+pub const MAX_RESULTS: usize = 100;
+
+/// Searches the market, optionally only for items of one app. Without either, returns what is
+/// popular at the moment.
+pub async fn search(web: &WebClient, term: &str, app_id: Option<u32>) -> Result<Vec<MarketItem>> {
+    let count = MAX_RESULTS.to_string();
     let app_id = app_id.map(|id| id.to_string());
-    let mut query = vec![("q", term.trim()), ("p", page.as_str()), ("l", "english")];
-    if let Some(app_id) = &app_id {
-        query.push(("appid", app_id));
-    }
-    let body = web
-        .get(&format!("{MARKET}/search"), &query, MAX_PAGE)
-        .await?;
-    tokio::task::spawn_blocking(move || {
-        let page = String::from_utf8_lossy(&body);
-        let items = results(&page);
-        if items.is_empty() && !page.contains("market") {
-            return Err(CommunityError::Response("the market page looks different"));
+    let term = term.trim();
+    let mut query = vec![("l", "english")];
+    let mut url = format!("{MARKET}/");
+    if !term.is_empty() || app_id.is_some() {
+        url.push_str("search");
+        query.extend([("q", term), ("count", &count)]);
+        if let Some(app_id) = &app_id {
+            query.push(("appid", app_id));
         }
-        Ok(items)
-    })
-    .await?
+    }
+    let body = web.get(&url, &query, MAX_PAGE).await?;
+    let read = move || results(&String::from_utf8_lossy(&body));
+    Ok(tokio::task::spawn_blocking(read).await?)
 }
 
 /// Current prices of an item in US dollars.
@@ -237,9 +233,12 @@ mod tests {
     #[ignore = "reads Steam's website"]
     async fn the_real_market_is_understood() -> Result<()> {
         let web = WebClient::new()?;
-        let items = search(&web, "case", Some(730), 1).await?;
+        let items = search(&web, "case", Some(730)).await?;
         println!("{} items, first {:?}", items.len(), items.first());
         assert!(items.len() >= 5);
+        let popular = search(&web, "", None).await?;
+        println!("{} popular items", popular.len());
+        assert!(popular.len() >= 5);
         let quote = quote(&web, 730, &items[0].hash_name).await?;
         assert!(quote.lowest_price.is_some());
         Ok(())

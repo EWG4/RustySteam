@@ -1,5 +1,6 @@
 //! The window: navigation, status bar, dialogs and what connects them to the backend.
 
+use crate::Place;
 use crate::demo;
 use crate::images::Images;
 use crate::state::{LoginStep, State, Tab};
@@ -49,7 +50,7 @@ fn waker(context: &egui::Context) -> rustysteam_app::backend::Waker {
 }
 
 impl RustySteamApp {
-    pub fn new(context: &egui::Context, logs: LogBuffer, tab: Tab, demo: bool) -> Result<Self> {
+    pub fn new(context: &egui::Context, logs: LogBuffer, demo: bool) -> Result<Self> {
         theme::apply(context);
         let settings_path = settings::settings_path();
         let settings = if demo {
@@ -66,7 +67,7 @@ impl RustySteamApp {
             backend,
             state,
             images: Images::default(),
-            tab,
+            tab: Tab::default(),
             settings_path,
             demo,
             tray: Tray::new(context)
@@ -85,8 +86,23 @@ impl RustySteamApp {
         })
     }
 
-    pub fn open_app(&mut self, app_id: u32) {
-        self.state.show_app(app_id);
+    /// Goes to a place that was named on the command line.
+    pub fn go(&mut self, place: Place) {
+        if let Some(tab) = place.tab {
+            self.open_tab(tab);
+        }
+        if let Some(section) = place.section {
+            self.open_tab(Tab::Community);
+            if !self.community.go(&mut self.state, &section, place.app) {
+                self.state
+                    .notice(format!("There is no section “{section}”"));
+            }
+        } else if let Some(app_id) = place.app {
+            self.state.show_app(app_id);
+        }
+        if let Some(page) = place.page {
+            self.state.open_web(page);
+        }
     }
 
     fn save_settings(&mut self) {
@@ -435,8 +451,11 @@ impl eframe::App for RustySteamApp {
             }
             None => {}
         }
-        if crate::instance::was_asked_to_show() {
+        if let Some(request) = crate::instance::take_request() {
             Self::show_window(context);
+            if let Some(place) = crate::read_place(&request) {
+                self.go(place);
+            }
         }
         self.handle_closing(context);
     }

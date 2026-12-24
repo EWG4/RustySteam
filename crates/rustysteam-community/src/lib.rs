@@ -20,4 +20,4 @@ pub mod text;
 mod web;
 
 pub use error::{CommunityError, Result};
-pub use web::WebClient;
+pub use web::{WebClient, WebLogin};

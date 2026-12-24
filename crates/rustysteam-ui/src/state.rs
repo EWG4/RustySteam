@@ -339,6 +339,16 @@ impl State {
         self.send(Command::CommunityAction(action));
     }
 
+    /// Fetches the names of games that the account does not own.
+    pub fn look_up_names(&mut self, mut apps: Vec<u32>) {
+        apps.retain(|id| self.owned_app(*id).is_none() && !self.listings.contains_key(id));
+        apps.sort_unstable();
+        apps.dedup();
+        if !apps.is_empty() {
+            self.send(Command::LoadListings(apps));
+        }
+    }
+
     /// Shows what the community has about a game.
     pub fn show_hub(&mut self, app_id: u32, section: HubSection) {
         self.hub = Some((app_id, section));
@@ -383,6 +393,7 @@ impl State {
         owned
             .or_else(|| Some(self.storage.games.get(&app_id)?.game.name.clone()))
             .or_else(|| Some(self.library.app(app_id)?.manifest.name.clone()))
+            .or_else(|| Some(self.listings.get(&app_id)?.item.name.clone()))
             .or_else(|| match self.store_pages.get(&app_id)? {
                 Remote::Ready(page) => Some(page.name.clone()),
                 _ => None,
@@ -729,6 +740,10 @@ impl State {
             }
             Event::Notice(text) => self.notice(text),
             Event::Community { query, result } => {
+                if let Ok(Answer::Notifications(found)) = &result {
+                    let apps = found.list.iter().filter_map(|entry| entry.app_id);
+                    self.look_up_names(apps.collect());
+                }
                 match &result {
                     Ok(Answer::Collections(found)) => self.add_collections(found),
                     Err(error) if query == Query::Collections => self.notice(error.clone()),

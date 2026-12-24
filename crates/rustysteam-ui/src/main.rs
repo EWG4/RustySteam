@@ -20,26 +20,48 @@ use anyhow::{Context, Result, bail};
 use app::RustySteamApp;
 use eframe::egui;
 use instance::Instance;
+use rustysteam_app::backend::WebPage;
 use state::Tab;
 
 const USAGE: &str = "\
 Usage: rustysteam [OPTIONS]
 
 Options:
-  --tab <library|store|community|downloads|friends|settings>  Tab to open first
-  --app <id>                                        Open the page of a game
-  --demo                                            Show sample data without signing in
-  --log-json                                       Write log lines to stderr as JSON
-  -h, --help                                       Show this text
+  --tab <library|store|community|downloads|friends|settings>
+                    Tab to open
+  --section <name>  Section of the community: profile, notifications, inventory, offers,
+                    market, points, hubs, screenshots, cloud or family. Together with --app:
+                    workshop, guides, discussions, screenshots or artwork
+  --app <id>        Open the page of a game
+  --page <name>     Open one of Steam's pages in the window: profile, badges, inventory,
+                    trades, market, points, notifications, chat, family, cloud or community
+  --demo            Show sample data without signing in
+  --log-json        Write log lines to stderr as JSON
+  -h, --help        Show this text
 
+If RustySteam is running already, it opens the place that was asked for.
 RUST_LOG sets the log filter, for example RUST_LOG=rustysteam_cdn=debug.";
+
+/// Where in the application to go.
+#[derive(Default)]
+pub struct Place {
+    pub tab: Option<Tab>,
+    pub section: Option<String>,
+    pub app: Option<u32>,
+    pub page: Option<WebPage>,
+}
+
+/// Reads what another copy has passed on. Anything that is not understood is ignored.
+pub fn read_place(lines: &str) -> Option<Place> {
+    let arguments = Arguments::parse(lines.lines().map(str::to_owned));
+    arguments.ok().flatten().map(|arguments| arguments.place)
+}
 
 #[derive(Default)]
 struct Arguments {
-    tab: Tab,
     log_json: bool,
     demo: bool,
-    app: Option<u32>,
+    place: Place,
 }
 
 impl Arguments {
@@ -51,13 +73,21 @@ impl Arguments {
                 "-h" | "--help" => return Ok(None),
                 "--app" => {
                     let id = arguments.next().context("--app needs a value")?;
-                    parsed.app = Some(id.parse().context("the app ID must be a number")?);
+                    parsed.place.app = Some(id.parse().context("the app ID must be a number")?);
                 }
                 "--demo" => parsed.demo = true,
                 "--log-json" => parsed.log_json = true,
                 "--tab" => {
                     let name = arguments.next().context("--tab needs a value")?;
-                    parsed.tab = Tab::from_name(&name).context("unknown tab")?;
+                    parsed.place.tab = Some(Tab::from_name(&name).context("unknown tab")?);
+                }
+                "--section" => {
+                    let name = arguments.next().context("--section needs a value")?;
+                    parsed.place.section = Some(name);
+                }
+                "--page" => {
+                    let name = arguments.next().context("--page needs a value")?;
+                    parsed.place.page = Some(WebPage::from_name(&name).context("unknown page")?);
                 }
                 other => bail!("unknown option {other}\n\n{USAGE}"),
             }
@@ -67,7 +97,8 @@ impl Arguments {
 }
 
 fn main() -> Result<()> {
-    let Some(arguments) = Arguments::parse(std::env::args().skip(1))? else {
+    let passed_on: Vec<_> = std::env::args().skip(1).collect();
+    let Some(arguments) = Arguments::parse(passed_on.iter().cloned())? else {
         println!("{USAGE}");
         return Ok(());
     };
@@ -75,7 +106,7 @@ fn main() -> Result<()> {
     let instance = if arguments.demo {
         None
     } else {
-        match Instance::acquire(&rustysteam_app::settings::data_dir())? {
+        match Instance::acquire(&rustysteam_app::settings::data_dir(), &passed_on.join("\n"))? {
             Some(instance) => Some(instance),
             // The running copy shows its window.
             None => return Ok(()),
@@ -105,11 +136,8 @@ fn main() -> Result<()> {
                 let window = context.egui_ctx.clone();
                 instance.watch(move || window.request_repaint());
             }
-            let mut app =
-                RustySteamApp::new(&context.egui_ctx, logs, arguments.tab, arguments.demo)?;
-            if let Some(app_id) = arguments.app {
-                app.open_app(app_id);
-            }
+            let mut app = RustySteamApp::new(&context.egui_ctx, logs, arguments.demo)?;
+            app.go(arguments.place);
             Ok(Box::new(app))
         }),
     )
@@ -128,8 +156,27 @@ mod tests {
     fn arguments_are_parsed() -> Result<()> {
         let parsed =
             parse(&["--tab", "downloads", "--log-json", "--demo", "--app", "620"])?.unwrap();
-        assert!(parsed.tab == Tab::Downloads && parsed.log_json && parsed.demo);
-        assert_eq!(parsed.app, Some(620));
+        assert!(parsed.log_json && parsed.demo);
+        assert_eq!(
+            (parsed.place.tab, parsed.place.app),
+            (Some(Tab::Downloads), Some(620))
+        );
+        let place = read_place(
+            "--section
+market
+--page
+badges",
+        )
+        .unwrap();
+        assert_eq!(place.section.as_deref(), Some("market"));
+        assert_eq!(place.page, Some(WebPage::Badges));
+        assert!(
+            read_place(
+                "--page
+https://evil.example"
+            )
+            .is_none()
+        );
         assert!(parse(&["--help"])?.is_none());
         for bad in [
             &["--tab"][..],

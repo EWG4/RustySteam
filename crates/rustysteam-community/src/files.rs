@@ -28,9 +28,9 @@ impl FileKind {
     fn matching(self) -> u32 {
         match self {
             Self::Workshop => 0,
-            Self::Artwork => 3,
-            Self::Video => 4,
-            Self::Screenshot => 5,
+            Self::Artwork => 2,
+            Self::Video => 3,
+            Self::Screenshot => 4,
             Self::Guide => 10,
         }
     }
@@ -272,4 +272,55 @@ pub async fn subscribe(session: &CmSession, app_id: u32, id: u64, on: bool) -> R
         session.call(request).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustysteam_proto::Logon;
+    use rustysteam_proto::session::discover_servers;
+
+    /// Works without an account, because these files are public.
+    #[tokio::test]
+    #[ignore = "asks Steam"]
+    async fn real_files_are_understood() -> Result<()> {
+        let servers = discover_servers().await?;
+        let (session, _streams) = CmSession::connect(&servers, Logon::Anonymous).await?;
+        for kind in [
+            FileKind::Workshop,
+            FileKind::Guide,
+            FileKind::Screenshot,
+            FileKind::Artwork,
+        ] {
+            let list = browse(&session, 620, kind, FileOrder::Popular, "", 1).await?;
+            let first = list.files.first();
+            println!(
+                "{kind:?}: {} of {}, first {:?} by {:?}, preview {:?}",
+                list.files.len(),
+                list.total,
+                first.map(|file| &file.title),
+                first.map(|file| file.author),
+                first.map(|file| &file.preview),
+            );
+            assert!(!list.files.is_empty(), "{kind:?}");
+            let file = details(&session, list.files[0].id).await?;
+            assert_eq!(file.id, list.files[0].id);
+            if kind == FileKind::Guide {
+                // Steam only hands out the text to accounts.
+                let sections = guide(&session, file.id).await;
+                println!("  {:?} sections", sections.map(|sections| sections.len()));
+            }
+        }
+        let found = browse(
+            &session,
+            620,
+            FileKind::Guide,
+            FileOrder::Popular,
+            "achievement",
+            1,
+        );
+        assert!(!found.await?.files.is_empty(), "search");
+        session.log_off().await;
+        Ok(())
+    }
 }

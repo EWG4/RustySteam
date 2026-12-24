@@ -1,6 +1,7 @@
 //! Steam's community. Every question has one answer, so that the interface can keep them.
 
 use super::{Event, UiSender};
+use rustysteam_auth::{StoredSession, tokens};
 use rustysteam_community::account::{
     Family, Inventory, Notifications, Profile, Rewards, TradeOffer,
 };
@@ -10,7 +11,7 @@ use rustysteam_community::forum::{Thread, Topic};
 use rustysteam_community::groups::{Group, GroupMessage};
 use rustysteam_community::market::{MarketItem, Quote};
 use rustysteam_community::{
-    CommunityError, Result, WebClient, account, cloud, files, forum, groups, market,
+    CommunityError, Result, WebClient, WebLogin, account, cloud, files, forum, groups, market,
 };
 use rustysteam_proto::CmSession;
 use std::path::PathBuf;
@@ -43,7 +44,6 @@ pub enum Query {
     Market {
         term: String,
         app_id: Option<u32>,
-        page: u32,
     },
     Quote {
         app_id: u32,
@@ -142,11 +142,45 @@ pub enum Action {
     },
 }
 
-async fn answer(session: Option<&CmSession>, web: &WebClient, query: &Query) -> Result<Answer> {
+/// Who asks: the connection to Steam, and what is needed to sign in to the website.
+#[derive(Clone)]
+pub struct Asker {
+    pub session: Option<CmSession>,
+    pub stored: Option<StoredSession>,
+    pub web: WebClient,
+}
+
+impl Asker {
+    fn session(&self) -> Result<&CmSession> {
+        let session = self.session.as_ref();
+        session.ok_or(CommunityError::Response("not connected to Steam"))
+    }
+
+    /// A new token for the website, which comes over the connection to Steam.
+    async fn login(&self) -> Result<WebLogin> {
+        let refused = CommunityError::Response("Steam does not let you sign in to the website");
+        let Some(stored) = &self.stored else {
+            return Err(refused);
+        };
+        match tokens::web_token(self.session()?, stored).await {
+            Ok(token) => Ok(WebLogin {
+                steam_id: stored.steam_id(),
+                token,
+            }),
+            Err(error) => {
+                warn!(%error, "no token for the website");
+                Err(refused)
+            }
+        }
+    }
+}
+
+async fn answer(asker: &Asker, query: &Query) -> Result<Answer> {
+    let web = &asker.web;
     // Public pages need no login.
     match query {
-        Query::Market { term, app_id, page } => {
-            let items = market::search(web, term, *app_id, *page).await?;
+        Query::Market { term, app_id } => {
+            let items = market::search(web, term, *app_id).await?;
             return Ok(Answer::Market(items));
         }
         Query::Quote { app_id, hash_name } => {
@@ -158,9 +192,22 @@ async fn answer(session: Option<&CmSession>, web: &WebClient, query: &Query) -> 
         Query::Thread { path, page } => {
             return Ok(Answer::Thread(forum::thread(web, path, *page).await?));
         }
+        Query::TradeOffers => {
+            let offers = account::trade_offers(web, &asker.login().await?).await?;
+            return Ok(Answer::TradeOffers(offers));
+        }
+        Query::CloudApps => {
+            return Ok(Answer::CloudApps(
+                cloud::apps(web, &asker.login().await?).await?,
+            ));
+        }
+        Query::CloudFiles(app_id) => {
+            let files = cloud::files(web, &asker.login().await?, *app_id).await?;
+            return Ok(Answer::CloudFiles(files));
+        }
         _ => {}
     }
-    let session = session.ok_or(CommunityError::Response("not connected to Steam"))?;
+    let session = asker.session()?;
     Ok(match query {
         Query::Profile => Answer::Profile(account::profile(session, session.steam_id()).await?),
         Query::Inventory {
@@ -168,7 +215,6 @@ async fn answer(session: Option<&CmSession>, web: &WebClient, query: &Query) -> 
             context,
             start,
         } => Answer::Inventory(account::inventory(session, *app_id, *context, *start).await?),
-        Query::TradeOffers => Answer::TradeOffers(account::trade_offers(session).await?),
         Query::Notifications => Answer::Notifications(account::notifications(session).await?),
         Query::Points => Answer::Points(account::points(session).await?),
         Query::Rewards {
@@ -200,10 +246,11 @@ async fn answer(session: Option<&CmSession>, web: &WebClient, query: &Query) -> 
         Query::GroupHistory { group, room } => {
             Answer::GroupHistory(groups::history(session, *group, *room).await?)
         }
-        Query::CloudApps => Answer::CloudApps(cloud::apps(session).await?),
-        Query::CloudFiles(app_id) => Answer::CloudFiles(cloud::files(session, *app_id).await?),
         Query::Collections => Answer::Collections(cloud::collections(session).await?),
-        Query::Market { .. }
+        Query::TradeOffers
+        | Query::CloudApps
+        | Query::CloudFiles(_)
+        | Query::Market { .. }
         | Query::Quote { .. }
         | Query::Topics { .. }
         | Query::Thread { .. } => {
@@ -212,9 +259,9 @@ async fn answer(session: Option<&CmSession>, web: &WebClient, query: &Query) -> 
     })
 }
 
-pub fn look_up(session: Option<CmSession>, web: WebClient, query: Query, ui: UiSender) {
+pub fn look_up(asker: Asker, query: Query, ui: UiSender) {
     tokio::spawn(async move {
-        let work = answer(session.as_ref(), &web, &query);
+        let work = answer(&asker, &query);
         let result = match timeout(TIMEOUT, work).await {
             Ok(Ok(answer)) => Ok(answer),
             Ok(Err(error)) => {
@@ -227,7 +274,8 @@ pub fn look_up(session: Option<CmSession>, web: WebClient, query: Query, ui: UiS
     });
 }
 
-async fn perform(session: &CmSession, web: &WebClient, action: &Action) -> Result<Option<String>> {
+async fn perform(asker: &Asker, action: &Action) -> Result<Option<String>> {
+    let session = asker.session()?;
     match action {
         Action::MarkNotificationsRead => account::mark_notifications_read(session).await?,
         Action::Subscribe { app_id, id, on } => {
@@ -237,7 +285,7 @@ async fn perform(session: &CmSession, web: &WebClient, action: &Action) -> Resul
             groups::send(session, *group, *room, text).await?;
         }
         Action::CopyCloudFiles { app_id, folder } => {
-            let count = cloud::download(session, web, *app_id, folder).await?;
+            let count = cloud::download(&asker.web, &asker.login().await?, *app_id, folder).await?;
             return Ok(Some(format!(
                 "{count} files copied to {}",
                 folder.display()
@@ -263,17 +311,13 @@ fn outdated(action: &Action) -> Option<Query> {
     }
 }
 
-pub fn act(session: Option<CmSession>, web: WebClient, action: Action, ui: UiSender) {
+pub fn act(asker: Asker, action: Action, ui: UiSender) {
     tokio::spawn(async move {
-        let Some(session) = session else {
-            ui.notice("Not connected to Steam").await;
-            return;
-        };
         let limit = match action {
             Action::CopyCloudFiles { .. } => COPY_TIMEOUT,
             _ => TIMEOUT,
         };
-        match timeout(limit, perform(&session, &web, &action)).await {
+        match timeout(limit, perform(&asker, &action)).await {
             Ok(Ok(Some(done))) => ui.notice(done).await,
             Ok(Ok(None)) => {}
             Ok(Err(error)) => {
@@ -283,7 +327,7 @@ pub fn act(session: Option<CmSession>, web: WebClient, action: Action, ui: UiSen
             Err(_) => ui.notice("Steam does not answer").await,
         }
         if let Some(query) = outdated(&action) {
-            look_up(Some(session), web, query, ui);
+            look_up(asker, query, ui);
         }
     });
 }

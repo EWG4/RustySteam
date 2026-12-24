@@ -253,6 +253,7 @@ fn answers(now: u64) -> Vec<(Query, Answer)> {
             Query::CloudApps,
             Answer::CloudApps(vec![CloudApp {
                 id: 413150,
+                name: "Stardew Valley".into(),
                 files: 6,
                 size: 3_200_000,
             }]),
