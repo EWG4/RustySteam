@@ -943,6 +943,8 @@ mod tests {
             launch: launch.into_iter().collect(),
             uses_vac: false,
             branch: None,
+            shared_depots: Default::default(),
+            without_dlc: Default::default(),
         };
         let mut storage = Storage::default();
         storage.libraries.push(LibraryInfo {

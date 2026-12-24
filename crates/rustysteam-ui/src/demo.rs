@@ -111,6 +111,8 @@ fn storage() -> Storage {
             }],
             uses_vac: false,
             branch: None,
+            shared_depots: Default::default(),
+            without_dlc: Default::default(),
         };
         let path = root.join("games").join(install_dir);
         let library = root.clone();

@@ -5,7 +5,7 @@ use eframe::egui::{self, Color32, RichText, ScrollArea, Ui};
 use rustysteam_app::backend::{Command, WebPage};
 use rustysteam_app::logging::LogLine;
 use rustysteam_friends::ConnectionState;
-use rustysteam_library::managed::LIBRARY_FOLDER;
+use rustysteam_library::managed::{LIBRARY_FOLDER, library_root};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use tracing::Level;
@@ -92,7 +92,7 @@ impl SettingsView {
             });
         }
         if let Some(root) = removed {
-            folders.retain(|folder| *folder != root && folder.join(LIBRARY_FOLDER) != root);
+            folders.retain(|folder| library_root(folder) != root);
             set_folders(state, folders.clone());
         }
         ui.add_space(4.0);
@@ -107,7 +107,10 @@ impl SettingsView {
                 .desired_width(360.0);
             ui.add(input);
             let folder = PathBuf::from(self.new_folder.trim());
-            let hint = format!("Creates a folder named {LIBRARY_FOLDER} in it");
+            let hint = format!(
+                "Games go to steamapps/common if it is one of Steam's library folders. Otherwise a \
+                 folder named {LIBRARY_FOLDER} is created in it."
+            );
             let button = ui.add_enabled(folder.is_absolute(), egui::Button::new("Add library"));
             if button.on_hover_text(hint).clicked() {
                 if folder.is_dir() {
@@ -123,7 +126,7 @@ impl SettingsView {
         });
         ui.add_space(6.0);
         let mut detect = state.settings.detect_steam;
-        let hint = "Reads the official client's list of games. Nothing of it is ever changed.";
+        let hint = "Reads the official client's list of games.";
         let label = "Also show games installed by the official Steam client";
         if ui
             .checkbox(&mut detect, label)
@@ -131,6 +134,19 @@ impl SettingsView {
             .changed()
         {
             set_detection(state, detect);
+        }
+        let mut restart = state.settings.restart_steam;
+        let hint = "Steam only finds new games when it starts. It is never restarted while a game \
+                    is running, or if it would ask you to sign in again.";
+        let label = "Restart Steam after games were installed or removed in its library";
+        if ui
+            .checkbox(&mut restart, label)
+            .on_hover_text(hint)
+            .changed()
+        {
+            state.settings.restart_steam = restart;
+            state.settings_changed = true;
+            state.send(Command::RestartSteam(restart));
         }
     }
 }

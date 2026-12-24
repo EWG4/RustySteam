@@ -27,6 +27,9 @@ pub enum LibraryError {
     #[error("this library was written by a newer version of RustySteam: {}", .0.display())]
     NewerLibrary(PathBuf),
 
+    #[error("Steam did not close")]
+    SteamStillRunning,
+
     #[error("no Steam installation found")]
     SteamNotFound,
 

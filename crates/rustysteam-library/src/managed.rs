@@ -1,6 +1,10 @@
-//! RustySteam's own library folders.
+//! Library folders that RustySteam installs games into.
 //!
-//! A library is a folder named `RustySteamLibrary` that is independent of the official client:
+//! In a library folder of the official client, games go to `steamapps/common` like the client's
+//! own, and `steamapps/rustysteam` holds the index. The client learns about them from the
+//! `appmanifest` files written by [`ManagedLibrary::register`], which it reads when it starts.
+//!
+//! Any other folder gets a library that is independent of the official client:
 //!
 //! ```text
 //! RustySteamLibrary/
@@ -10,11 +14,11 @@
 //! ```
 //!
 //! The index is replaced atomically and the previous version is kept as a backup. Files are only
-//! ever deleted below `games/<folder>` of a game listed in the index, see [`game_folder`].
+//! ever deleted below the folder of a game listed in the index, see [`game_folder`].
 
 use crate::error::{LibraryError, Result};
 use crate::launch::LaunchOption;
-use crate::manifest::{InstalledDepot, is_plain_name};
+use crate::manifest::{AppManifest, InstalledDepot, Registration, is_plain_name};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -28,6 +32,10 @@ use tracing::warn;
 pub const LIBRARY_FOLDER: &str = "RustySteamLibrary";
 const INDEX: &str = "rustysteam_library.json";
 const GAMES: &str = "games";
+const STEAMAPPS: &str = "steamapps";
+const COMMON: &str = "common";
+/// Folder in `steamapps` for the index of games installed by RustySteam.
+const STEAM_DATA: &str = "rustysteam";
 const FILES: &str = "files";
 const FORMAT_VERSION: u32 = 1;
 /// Folder inside a game's folder where downloads are assembled.
@@ -55,6 +63,8 @@ pub enum Refusal {
     NotManaged,
     #[error("files of the game are in use; close it and try again")]
     InUse,
+    #[error("Steam is updating this game; wait until it is done")]
+    SteamIsBusy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -91,6 +101,12 @@ pub struct ManagedGame {
     /// Name of the chosen beta, if any.
     #[serde(default)]
     pub branch: Option<String>,
+    /// Depots that belong to other apps, such as shared components.
+    #[serde(default)]
+    pub shared_depots: BTreeSet<u32>,
+    /// DLC that was left out.
+    #[serde(default)]
+    pub without_dlc: BTreeSet<u32>,
 }
 
 /// A file that belongs to a game.
@@ -110,6 +126,9 @@ struct Index {
     /// Folders of removed games that still hold files of the user.
     #[serde(default)]
     leftovers: BTreeSet<String>,
+    /// Apps that were installed, changed or removed without the official client knowing.
+    #[serde(default)]
+    unregistered: BTreeSet<u32>,
 }
 
 /// What removing a game would do.
@@ -250,9 +269,50 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     }
 }
 
+/// The library folder of the official client that a path belongs to: the folder itself, its
+/// `steamapps` or `steamapps/common`.
+fn steam_library(path: &Path) -> Option<&Path> {
+    let is_named = |path: &Path, name: &str| {
+        path.file_name()
+            .is_some_and(|found| found.eq_ignore_ascii_case(name))
+    };
+    let root = if is_named(path, STEAMAPPS) {
+        path.parent()?
+    } else {
+        match path.parent() {
+            Some(parent) if is_named(path, COMMON) && is_named(parent, STEAMAPPS) => {
+                parent.parent()?
+            }
+            _ => path,
+        }
+    };
+    root.join(STEAMAPPS).is_dir().then_some(root)
+}
+
+/// Root of the library that [`ManagedLibrary::open`] uses for a folder.
+pub fn library_root(parent: &Path) -> PathBuf {
+    if parent
+        .file_name()
+        .is_some_and(|name| name == LIBRARY_FOLDER)
+    {
+        return parent.to_owned();
+    }
+    let own = parent.join(LIBRARY_FOLDER);
+    // A library from before RustySteam used Steam's folders keeps working.
+    if own.join(INDEX).exists() {
+        return own;
+    }
+    steam_library(parent).map_or(own, Path::to_owned)
+}
+
 #[derive(Debug)]
 pub struct ManagedLibrary {
     root: PathBuf,
+    /// Holds the index and the lists of files.
+    data: PathBuf,
+    games: PathBuf,
+    /// `steamapps`, if this is a library folder of the official client.
+    steamapps: Option<PathBuf>,
     index: Index,
 }
 
@@ -260,23 +320,134 @@ impl ManagedLibrary {
     /// Opens the library in `parent`, or in `parent` itself if that is a library folder. It is
     /// created if it does not exist.
     pub fn open(parent: &Path) -> Result<Self> {
-        let root = if parent
-            .file_name()
-            .is_some_and(|name| name == LIBRARY_FOLDER)
-        {
-            parent.to_owned()
-        } else {
-            parent.join(LIBRARY_FOLDER)
+        let root = library_root(parent);
+        let is_own = root.file_name().is_some_and(|name| name == LIBRARY_FOLDER);
+        let steamapps = (!is_own).then(|| root.join(STEAMAPPS));
+        let (data, games) = match &steamapps {
+            Some(steamapps) => (steamapps.join(STEAM_DATA), steamapps.join(COMMON)),
+            None => (root.clone(), root.join(GAMES)),
         };
-        for folder in [GAMES, FILES] {
-            let folder = root.join(folder);
+        for folder in [games.clone(), data.join(FILES)] {
             fs::create_dir_all(&folder).map_err(LibraryError::io(folder))?;
         }
-        let index = read_json::<Index>(&root.join(INDEX))?.unwrap_or_default();
+        let index = read_json::<Index>(&data.join(INDEX))?.unwrap_or_default();
         if index.version > FORMAT_VERSION {
             return Err(LibraryError::NewerLibrary(root));
         }
-        Ok(Self { root, index })
+        Ok(Self {
+            root,
+            data,
+            games,
+            steamapps,
+            index,
+        })
+    }
+
+    fn steam_manifest_path(&self, app_id: u32) -> Option<PathBuf> {
+        let steamapps = self.steamapps.as_ref()?;
+        Some(steamapps.join(format!("appmanifest_{app_id}.acf")))
+    }
+
+    /// The official client's record of an app.
+    fn steam_manifest(&self, app_id: u32) -> Option<AppManifest> {
+        let bytes = fs::read(self.steam_manifest_path(app_id)?).ok()?;
+        AppManifest::parse(&String::from_utf8_lossy(&bytes)).ok()
+    }
+
+    /// Takes over what the official client has done with games in its library since the last time.
+    pub fn refresh(&mut self) -> Result<()> {
+        if self.steamapps.is_none() {
+            return Ok(());
+        }
+        let mut changed = false;
+        for app_id in self.index.games.keys().copied().collect::<Vec<_>>() {
+            if self.index.unregistered.contains(&app_id) {
+                continue;
+            }
+            let manifest = self.steam_manifest(app_id);
+            let Some(game) = self.index.games.get_mut(&app_id) else {
+                continue;
+            };
+            if game.state != GameState::Installed {
+                continue;
+            }
+            match manifest {
+                Some(app) if app.is_installed() && !app.is_busy() => {
+                    if app.build_id != game.build_id && app.install_dir == game.install_dir {
+                        game.build_id = app.build_id;
+                        game.size = app.size_on_disk;
+                        game.depots = app.depots;
+                        changed = true;
+                    }
+                }
+                Some(_) => {}
+                None if fs::symlink_metadata(self.games.join(&game.install_dir)).is_err() => {
+                    self.index.games.remove(&app_id);
+                    changed = true;
+                }
+                None => {}
+            }
+        }
+        if changed { self.save() } else { Ok(()) }
+    }
+
+    /// Whether the official client has to be told about changes, see [`Self::register`].
+    pub fn needs_registration(&self) -> bool {
+        self.index.unregistered.iter().any(|id| {
+            let game = self.index.games.get(id);
+            game.is_none_or(|game| game.state == GameState::Installed)
+        })
+    }
+
+    /// Writes the official client's records of games that RustySteam has installed or removed in
+    /// its library. The client must be closed, as it overwrites them otherwise.
+    pub fn register(&mut self, owner: Option<u64>) -> Result<()> {
+        for app_id in self.index.unregistered.clone() {
+            let Some(path) = self.steam_manifest_path(app_id) else {
+                break;
+            };
+            match self.index.games.get(&app_id) {
+                Some(game) if game.state == GameState::Installed => {
+                    let own = |depot: &&InstalledDepot| !game.shared_depots.contains(&depot.id);
+                    let old = self.steam_manifest(app_id);
+                    let old_text = fs::read_to_string(&path).unwrap_or_default();
+                    let auto_update = rustysteam_proto::kv::parse_text(&old_text)
+                        .ok()
+                        .and_then(|old| old.object("AppState")?.parsed("AutoUpdateBehavior"));
+                    let text = Registration {
+                        app_id,
+                        name: &game.name,
+                        install_dir: &game.install_dir,
+                        build_id: game.build_id,
+                        size: game.size,
+                        depots: game.depots.iter().filter(own).copied().collect(),
+                        language: &game.language,
+                        branch: game.branch.as_deref(),
+                        without_dlc: game.without_dlc.iter().copied().collect(),
+                        updated_at: game.installed_at,
+                        last_played: old.map_or(0, |old| old.last_played).max(game.last_played),
+                        owner,
+                        auto_update: auto_update.unwrap_or_default(),
+                    }
+                    .to_text();
+                    let temporary = path.with_extension("acf.rustysteam");
+                    fs::write(&temporary, text)
+                        .and_then(|()| fs::rename(&temporary, &path))
+                        .map_err(LibraryError::io(&path))?;
+                }
+                // Told once it is complete.
+                Some(_) => continue,
+                None => match fs::remove_file(&path) {
+                    Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                        return Err(LibraryError::io(path)(error));
+                    }
+                    _ => {}
+                },
+            }
+            self.index.unregistered.remove(&app_id);
+            self.save()?;
+        }
+        Ok(())
     }
 
     pub fn root(&self) -> &Path {
@@ -288,7 +459,7 @@ impl ManagedLibrary {
     }
 
     fn games_folder(&self) -> PathBuf {
-        self.root.join(GAMES)
+        self.games.clone()
     }
 
     /// Where a game is or will be.
@@ -297,7 +468,7 @@ impl ManagedLibrary {
     }
 
     fn files_path(&self, app_id: u32) -> PathBuf {
-        self.root.join(FILES).join(format!("{app_id}.json"))
+        self.data.join(FILES).join(format!("{app_id}.json"))
     }
 
     pub fn tracked_files(&self, app_id: u32) -> Result<Vec<TrackedFile>> {
@@ -306,7 +477,7 @@ impl ManagedLibrary {
 
     fn save(&mut self) -> Result<()> {
         self.index.version = FORMAT_VERSION;
-        write_json(&self.root.join(INDEX), &self.index)
+        write_json(&self.data.join(INDEX), &self.index)
     }
 
     /// Prepares installing, updating or repairing a game and returns its folder.
@@ -329,6 +500,9 @@ impl ManagedLibrary {
         };
         if self.index.games.iter().any(shared) {
             return Err(Refusal::FolderInUse(target).into());
+        }
+        if self.steam_manifest(app_id).is_some_and(|app| app.is_busy()) {
+            return Err(Refusal::SteamIsBusy.into());
         }
         let known = self.index.games.get(&app_id).cloned();
         let ours = known
@@ -394,6 +568,14 @@ impl ManagedLibrary {
             ..game.clone()
         };
         self.index.leftovers.remove(&game.install_dir);
+        let is_known = self.steam_manifest(app_id).is_some_and(|app| {
+            app.is_installed()
+                && app.build_id == game.build_id
+                && app.install_dir == game.install_dir
+        });
+        if self.steamapps.is_some() && !is_known {
+            self.index.unregistered.insert(app_id);
+        }
         self.save()
     }
 
@@ -439,6 +621,9 @@ impl ManagedLibrary {
     /// Permanently deletes the files of a game. Files that were added to its folder are only
     /// deleted with `include_extra`.
     pub fn uninstall(&mut self, app_id: u32, include_extra: bool) -> Result<Removed> {
+        if self.steam_manifest(app_id).is_some_and(|app| app.is_busy()) {
+            return Err(Refusal::SteamIsBusy.into());
+        }
         let plan = self.removal_plan(app_id)?;
         let game = self
             .index
@@ -484,6 +669,12 @@ impl ManagedLibrary {
             self.index.leftovers.remove(&install_dir);
         }
         self.index.games.remove(&app_id);
+        let manifest = self.steam_manifest_path(app_id);
+        if manifest.is_some_and(|path| path.exists()) {
+            self.index.unregistered.insert(app_id);
+        } else {
+            self.index.unregistered.remove(&app_id);
+        }
         self.save()?;
         let list = self.files_path(app_id);
         for path in [backup_path(&list), list] {
@@ -568,6 +759,27 @@ impl Libraries {
         self.list.iter()
     }
 
+    /// See [`ManagedLibrary::refresh`].
+    pub fn refresh(&mut self) {
+        for library in &mut self.list {
+            if let Err(error) = library.refresh() {
+                warn!(root = %library.root.display(), %error, "could not refresh a library");
+            }
+        }
+    }
+
+    /// See [`ManagedLibrary::needs_registration`].
+    pub fn need_registration(&self) -> bool {
+        self.list.iter().any(ManagedLibrary::needs_registration)
+    }
+
+    /// See [`ManagedLibrary::register`].
+    pub fn register(&mut self, owner: Option<u64>) -> Result<()> {
+        self.list
+            .iter_mut()
+            .try_for_each(|library| library.register(owner))
+    }
+
     pub fn find(&self, app_id: u32) -> Option<(&ManagedLibrary, &ManagedGame)> {
         self.list
             .iter()
@@ -650,7 +862,105 @@ mod tests {
             launch: Vec::new(),
             uses_vac: false,
             branch: None,
+            shared_depots: BTreeSet::new(),
+            without_dlc: BTreeSet::new(),
         }
+    }
+
+    /// A library folder like the official client's.
+    fn steam_fixture() -> Fixture {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("steamapps/common")).unwrap();
+        let library = ManagedLibrary::open(&dir.path().join("steamapps/common")).unwrap();
+        Fixture { dir, library }
+    }
+
+    #[test]
+    fn steam_folders_are_recognized() {
+        let fixture = steam_fixture();
+        let root = fixture.dir.path();
+        for path in [
+            root.to_owned(),
+            root.join("steamapps"),
+            root.join("steamapps").join("common"),
+        ] {
+            assert_eq!(library_root(&path), root);
+        }
+        let game = root.join("steamapps/common/Game");
+        assert_eq!(library_root(&game), game.join(LIBRARY_FOLDER));
+        // An older library in the same place stays as it is.
+        let common = root.join("steamapps").join("common");
+        write(&common, "RustySteamLibrary/rustysteam_library.json");
+        assert_eq!(library_root(&common), common.join(LIBRARY_FOLDER));
+    }
+
+    #[test]
+    fn steam_learns_about_games_in_its_folder() {
+        let mut fixture = steam_fixture();
+        let folder = fixture.install(1, &["game.exe"]);
+        let steamapps = fixture.dir.path().join("steamapps");
+        let expected = fs::canonicalize(steamapps.join("common").join("Game")).unwrap();
+        assert_eq!(folder, expected);
+        let record = steamapps.join("appmanifest_10.acf");
+        assert!(fixture.library.needs_registration() && !record.exists());
+        fixture.library.register(Some(7)).unwrap();
+        assert!(!fixture.library.needs_registration());
+        let app = fixture.library.steam_manifest(APP).unwrap();
+        assert!(app.is_installed());
+        assert_eq!((app.build_id, app.depots.len()), (1, 1));
+
+        // A repair changes nothing for Steam, an update does.
+        fixture.install(1, &["game.exe"]);
+        assert!(!fixture.library.needs_registration());
+        fixture.install(2, &["game.exe"]);
+        assert!(fixture.library.needs_registration());
+        fixture.library.register(None).unwrap();
+        assert_eq!(fixture.library.steam_manifest(APP).unwrap().build_id, 2);
+
+        fixture.library.uninstall(APP, false).unwrap();
+        assert!(fixture.library.needs_registration() && record.exists());
+        fixture.library.register(None).unwrap();
+        assert!(!record.exists() && !fixture.library.needs_registration());
+    }
+
+    #[test]
+    fn changes_by_steam_are_taken_over() {
+        let mut fixture = steam_fixture();
+        let folder = fixture.install(1, &["game.exe"]);
+        fixture.library.register(None).unwrap();
+        let record = fixture.library.steam_manifest_path(APP).unwrap();
+        let text = fs::read_to_string(&record).unwrap();
+        fs::write(
+            &record,
+            text.replace("\"buildid\"\t\t\"1\"", "\"buildid\"\t\t\"9\""),
+        )
+        .unwrap();
+        fixture.library.refresh().unwrap();
+        assert_eq!(fixture.library.games()[&APP].build_id, 9);
+
+        let busy = text.replace("\"StateFlags\"\t\t\"4\"", "\"StateFlags\"\t\t\"1026\"");
+        fs::write(&record, busy).unwrap();
+        let begun = fixture.library.begin(APP, &game(3), &files(&["game.exe"]));
+        assert_eq!(refusal(begun), Refusal::SteamIsBusy);
+        assert_eq!(
+            refusal(fixture.library.uninstall(APP, false)),
+            Refusal::SteamIsBusy
+        );
+        assert!(folder.join("game.exe").exists());
+
+        fs::remove_file(&record).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+        fixture.library.refresh().unwrap();
+        assert!(fixture.library.games().is_empty(), "removed in Steam");
+    }
+
+    #[test]
+    fn a_game_of_steam_is_not_overwritten() {
+        let mut fixture = steam_fixture();
+        let common = fixture.dir.path().join("steamapps/common");
+        write(&common.join("Game"), "game.exe");
+        let begun = fixture.library.begin(APP, &game(1), &files(&["game.exe"]));
+        assert!(matches!(refusal(begun), Refusal::FolderInUse(_)));
     }
 
     fn files(names: &[&str]) -> Vec<TrackedFile> {

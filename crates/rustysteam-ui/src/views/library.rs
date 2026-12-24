@@ -432,7 +432,7 @@ fn detect_steam(ui: &mut Ui, state: &mut State) {
         ui,
         Icon::Library,
         "Steam detection is off",
-        "RustySteam can also list games that the official client has installed. It only reads them.",
+        "RustySteam can also list games that the official client has installed.",
     );
     ui.vertical_centered(|ui| {
         if widgets::wide_button(ui, "Turn on", vec2(140.0, 40.0)).clicked() {

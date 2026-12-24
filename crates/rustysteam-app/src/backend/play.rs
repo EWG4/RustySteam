@@ -84,6 +84,11 @@ impl Sessions {
         });
     }
 
+    pub fn are_running(&self) -> bool {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        !running.is_empty()
+    }
+
     /// Ends a game without asking it to save.
     pub fn stop(&self, app_id: u32) {
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);

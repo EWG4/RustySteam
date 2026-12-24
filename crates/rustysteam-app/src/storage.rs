@@ -134,6 +134,8 @@ mod tests {
             launch: Vec::new(),
             uses_vac: false,
             branch: None,
+            shared_depots: Default::default(),
+            without_dlc: Default::default(),
         };
         let local = LocalGame {
             game,

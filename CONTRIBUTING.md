@@ -41,7 +41,8 @@ cargo run --release -p rustysteam-cdn --example anonymous_download -- target/dow
 - Secrets use `SecretString` or `Zeroizing`, and types that hold them do not print them. Add a test when
   you add such a type.
 - Everything that deletes files goes through `game_folder` in `rustysteam-library`.
-- The official client's files are only read, never written.
+- Of the official client's files, only the `appmanifest` files of games that RustySteam has installed are
+  written, by `ManagedLibrary::register` and only while the client is closed. Everything else is read.
 - Behaviour that can go wrong gets a test. Tests must not need an account.
 
 ## Personal data

@@ -3,6 +3,7 @@
 use anyhow::{Context, Result};
 use directories::ProjectDirs;
 use rustysteam_friends::PersonaState;
+use rustysteam_library::{find_steam_root, library_folders};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -37,6 +38,8 @@ pub struct Settings {
     pub default_library: Option<PathBuf>,
     /// Also list games that the official client has installed.
     pub detect_steam: bool,
+    /// Restart the official client when games were installed or removed in its library.
+    pub restart_steam: bool,
     /// Parallel chunk transfers.
     pub concurrency: usize,
     /// Bytes per second, 0 for no limit.
@@ -67,9 +70,10 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            library_folders: vec![default_library_folder()],
+            library_folders: default_library_folders(),
             default_library: None,
             detect_steam: false,
+            restart_steam: true,
             concurrency: 8,
             bandwidth: 0,
             language: "english".to_owned(),
@@ -114,7 +118,7 @@ impl Settings {
             Self::default()
         });
         if settings.library_folders.is_empty() {
-            settings.library_folders.push(default_library_folder());
+            settings.library_folders = default_library_folders();
         }
         settings.scale = settings.scale.clamp(0.75, 2.0);
         settings
@@ -143,8 +147,19 @@ pub fn data_dir() -> PathBuf {
     )
 }
 
-fn default_library_folder() -> PathBuf {
-    data_dir()
+/// Where Steam installs games, or a folder of our own without Steam.
+fn default_library_folders() -> Vec<PathBuf> {
+    let folders = find_steam_root().and_then(|root| library_folders(&root));
+    let mut folders: Vec<_> = folders
+        .unwrap_or_default()
+        .into_iter()
+        .map(|folder| folder.path)
+        .filter(|path| path.join("steamapps").is_dir())
+        .collect();
+    if folders.is_empty() {
+        folders.push(data_dir());
+    }
+    folders
 }
 
 pub fn settings_path() -> PathBuf {

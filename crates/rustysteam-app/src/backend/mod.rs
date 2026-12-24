@@ -35,7 +35,9 @@ use rustysteam_library::account::{self, AccountInfo, Achievement, Playtime, Prog
 use rustysteam_library::components::{self, Installer};
 use rustysteam_library::launch::{self, Compatibility, LaunchOption};
 use rustysteam_library::managed::{RemovalPlan, Removed};
-use rustysteam_library::{AppMetadata, Libraries, Library, MetadataCache, find_steam_root};
+use rustysteam_library::{
+    AppMetadata, Libraries, Library, MetadataCache, find_steam_root, steam_client,
+};
 use rustysteam_proto::CmSession;
 use rustysteam_proto::session::License;
 use rustysteam_store::{
@@ -43,6 +45,7 @@ use rustysteam_store::{
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::runtime::Runtime;
@@ -134,6 +137,8 @@ pub enum Command {
     SetLibraryFolders(Vec<PathBuf>),
     /// Whether to list games of the official client as well.
     DetectSteam(bool),
+    /// Whether to restart the official client so that it finds new games.
+    RestartSteam(bool),
     /// Deletes cached pictures.
     ClearCache,
     PauseDownload {
@@ -350,6 +355,9 @@ impl Backend {
             ),
             inspector: Arc::default(),
             detect_steam: settings.detect_steam,
+            restart_steam: settings.restart_steam,
+            registering: Arc::default(),
+            told: Arc::default(),
             remembered: true,
             installs,
             content: Arc::new(content),
@@ -448,6 +456,11 @@ struct Actor {
     sessions: Sessions,
     inspector: Arc<Mutex<Inspector>>,
     detect_steam: bool,
+    restart_steam: bool,
+    /// Held while the official client is told about games.
+    registering: Arc<tokio::sync::Mutex<()>>,
+    /// Whether the user knows that the official client could not be restarted.
+    told: Arc<AtomicBool>,
     /// Whether the current login may be stored.
     remembered: bool,
     downloads: Downloads,
@@ -474,7 +487,10 @@ impl Actor {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = rescan.tick(), if resume => self.scan_library(),
+                _ = rescan.tick(), if resume => {
+                    self.scan_library();
+                    self.register_with_steam();
+                }
                 Some(message) = internal.recv() => self.handle_internal(message).await,
                 command = commands.recv() => match command {
                     Some(command) => self.handle(command).await,
@@ -557,6 +573,10 @@ impl Actor {
             Command::DetectSteam(detect) => {
                 self.detect_steam = detect;
                 self.scan_library();
+            }
+            Command::RestartSteam(restart) => {
+                self.restart_steam = restart;
+                self.told.store(false, Ordering::Relaxed);
             }
             Command::ClearCache => self.clear_cache(),
             Command::Download {
@@ -725,7 +745,10 @@ impl Actor {
                 }
             }
             Internal::ConnectionEnded(..) => {}
-            Internal::LibraryChanged => self.scan_library(),
+            Internal::LibraryChanged => {
+                self.scan_library();
+                self.register_with_steam();
+            }
         }
     }
 
@@ -1029,6 +1052,76 @@ impl Actor {
         }
     }
 
+    /// Tells the official client about games that were installed or removed in its library. It
+    /// only looks for them when it starts, so it is restarted, but never while something is
+    /// being downloaded or played. Until then the change is remembered in the library.
+    fn register_with_steam(&self) {
+        if !self.downloads.are_idle() || self.sessions.are_running() {
+            return;
+        }
+        let Ok(guard) = Arc::clone(&self.registering).try_lock_owned() else {
+            return;
+        };
+        let owner = self.session.as_ref().map(StoredSession::steam_id);
+        let (ui, installs) = (self.ui.clone(), Arc::clone(&self.installs));
+        let (restart, told) = (self.restart_steam, Arc::clone(&self.told));
+        tokio::spawn(async move {
+            let _guard = guard;
+            let pending = Arc::clone(&installs);
+            let plan = move || {
+                lock(&pending)
+                    .need_registration()
+                    .then(|| registration_plan(restart))
+            };
+            let Ok(Some(plan)) = spawn_blocking(plan).await else {
+                return;
+            };
+            let root = match plan {
+                Registration::Now => None,
+                Registration::Restart(root) => Some(root),
+                Registration::Later => return,
+                Registration::ByUser => {
+                    if !told.swap(true, Ordering::Relaxed) {
+                        ui.notice("Close Steam and start it again to see the change there")
+                            .await;
+                    }
+                    return;
+                }
+            };
+            if told.load(Ordering::Relaxed) && root.is_some() {
+                return;
+            }
+            let restarts = root.is_some();
+            if restarts {
+                ui.notice("Restarting Steam, so that it sees the change")
+                    .await;
+            }
+            let register = move || {
+                if let Some(root) = &root {
+                    steam_client::shut_down(root)?;
+                }
+                let registered = lock(&installs).register(owner);
+                // Also after an error: Steam was running before.
+                let started = root.as_deref().map_or(Ok(()), steam_client::start);
+                registered.and(started)
+            };
+            match spawn_blocking(register).await {
+                Ok(Ok(())) => {
+                    info!(restarts, "told Steam about changed games");
+                    told.store(false, Ordering::Relaxed);
+                }
+                Ok(Err(error)) => {
+                    warn!(%error, "could not tell Steam about changed games");
+                    if !told.swap(true, Ordering::Relaxed) {
+                        ui.notice(format!("Steam does not know about the change yet: {error}"))
+                            .await;
+                    }
+                }
+                Err(error) => error!(%error, "telling Steam failed"),
+            }
+        });
+    }
+
     /// Reports what is installed if it differs from the last scan.
     fn scan_library(&self) {
         let ui = self.ui.clone();
@@ -1043,7 +1136,9 @@ impl Actor {
                 } else {
                     Ok(Library::default())
                 };
-                (library, Storage::read(&lock(&installs)))
+                let mut installs = lock(&installs);
+                installs.refresh();
+                (library, Storage::read(&installs))
             };
             let (library, storage) = match spawn_blocking(scan).await {
                 Ok((Ok(library), storage)) => (library, storage),
@@ -1081,6 +1176,33 @@ impl Actor {
                 }
             }
         });
+    }
+}
+
+/// How the official client learns about games.
+enum Registration {
+    /// It is closed and will read the files when it starts.
+    Now,
+    Restart(PathBuf),
+    /// A game is running.
+    Later,
+    /// It may not or cannot be restarted.
+    ByUser,
+}
+
+fn registration_plan(restart: bool) -> Registration {
+    match (steam_client::is_running(), find_steam_root()) {
+        (Some(false), _) => Registration::Now,
+        (Some(true), Ok(root)) if restart && steam_client::stays_signed_in(&root) => {
+            if steam_client::is_playing() {
+                Registration::Later
+            } else {
+                Registration::Restart(root)
+            }
+        }
+        (Some(true), _) => Registration::ByUser,
+        // Files that Steam does not know yet are left alone while it runs.
+        (None, _) => Registration::Now,
     }
 }
 
