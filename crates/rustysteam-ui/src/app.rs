@@ -314,7 +314,8 @@ impl RustySteamApp {
                 if self.state.is_signed_in() {
                     let friends = self.state.friends.iter();
                     let online = friends.filter(|friend| friend.state.is_online()).count();
-                    let text = theme::muted(format!("{online} friends online")).size(12.5);
+                    let noun = if online == 1 { "friend" } else { "friends" };
+                    let text = theme::muted(format!("{online} {noun} online")).size(12.5);
                     if ui
                         .add(egui::Label::new(text).sense(Sense::click()))
                         .clicked()

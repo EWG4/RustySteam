@@ -1,6 +1,6 @@
 //! Group chats.
 
-use super::community::person;
+use super::community::{own_id, person};
 use super::format_age;
 use crate::images::Images;
 use crate::state::{Remote, State};
@@ -27,6 +27,8 @@ pub struct GroupsView {
 
 impl GroupsView {
     pub fn show(&mut self, ui: &mut Ui, state: &mut State, images: &mut Images) {
+        // Tells the own account apart from the other members.
+        state.ask(&Query::Profile);
         let groups = match state.ask(&Query::Groups) {
             Remote::Ready(answer) => answer,
             Remote::Loading => {
@@ -198,7 +200,9 @@ fn title(state: &State, group: &Group) -> String {
     if !group.name.is_empty() {
         return group.name.clone();
     }
-    let members = group.members.iter().take(3);
+    let own = own_id(state);
+    let others = group.members.iter().filter(|id| Some(**id) != own);
+    let members = others.take(3);
     let names: Vec<_> = members.map(|member| person(state, *member)).collect();
     if names.is_empty() {
         "Unnamed group".to_owned()

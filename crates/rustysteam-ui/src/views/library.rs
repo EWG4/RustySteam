@@ -163,11 +163,12 @@ impl LibraryView {
             });
         });
         let entries = &self.entries;
+        // Has to be known before the visible rows are worked out.
+        ui.spacing_mut().item_spacing.y = 0.0;
         ScrollArea::vertical()
             .id_salt("game list")
             .auto_shrink(false)
             .show_rows(ui, ROW_HEIGHT, entries.len(), |ui, range| {
-                ui.spacing_mut().item_spacing.y = 0.0;
                 for entry in &entries[range] {
                     row(ui, state, images, entry);
                 }

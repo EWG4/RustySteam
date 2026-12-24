@@ -908,6 +908,10 @@ fn profile(ui: &mut Ui, state: &mut State, images: &mut Images) {
             let url = format!("https://avatars.steamstatic.com/{hash}_full.jpg");
             let picture = [Artwork::Url(url, 184), Artwork::Avatar(hash.clone())];
             images.paint(ui, face, &picture, 8, Color32::WHITE, "");
+        } else {
+            let radius = face.width() / 2.0;
+            let name = &profile.name;
+            widgets::initial(ui.painter(), face.center(), radius, name, ACCENT_FILL);
         }
         if let Some(frame) = &profile.avatar_frame {
             let frame = [Artwork::Url(frame.clone(), 224)];
@@ -1533,6 +1537,17 @@ fn row(
     response
 }
 
+/// Steam ID of the signed-in account, once its profile has been loaded.
+pub fn own_id(state: &State) -> Option<u64> {
+    match state.answers.get(&Query::Profile)? {
+        Remote::Ready(answer) => match answer.as_ref() {
+            Answer::Profile(profile) => Some(profile.steam_id),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Name of a friend, or what is known about somebody else.
 pub fn person(state: &State, steam_id: u64) -> String {
     let friend = state
@@ -1542,10 +1557,7 @@ pub fn person(state: &State, steam_id: u64) -> String {
     if let Some(friend) = friend {
         return friend.display_name();
     }
-    if let Some(Remote::Ready(answer)) = state.answers.get(&Query::Profile)
-        && let Answer::Profile(profile) = answer.as_ref()
-        && profile.steam_id == steam_id
-    {
+    if own_id(state) == Some(steam_id) {
         return "You".to_owned();
     }
     format!("Member {}", steam_id % 10_000)

@@ -5,8 +5,6 @@
   Your library, store browsing, downloads and chat, without the official client running.
 </p>
 
-<!-- Screenshot or GIF goes here. Take it with `rustysteam --demo`, which shows no personal data. -->
-
 > **Unofficial.** RustySteam is not affiliated with or endorsed by Valve Corporation. Steam and the
 > Steam logo are trademarks of Valve Corporation. Valve does not support third-party clients and may
 > restrict accounts that use them. Read the [Steam Subscriber Agreement][ssa] and decide for
@@ -14,8 +12,8 @@
 
 ## Why
 
-- **Light.** One native window drawn by egui, without a Chromium or Node.js of its own. Around 100 MB of
-  memory with a library of 500 games.
+- **Light.** One native window drawn by egui, without a Chromium or Node.js of its own. Between 100 and
+  130 MB of memory in our measurements on Windows, more while one of Steam's own pages is open.
 - **Standalone.** Login, library, downloads and chat talk to Steam directly. Games are installed into
   RustySteam's own library, and the official client never has to run or restart for that.
 - **Careful with your account.** Logins are kept only in the credential store of your system.
@@ -41,7 +39,17 @@
 | **Versions** | Public betas, choosing DLC, installers of shared components such as Visual C++ |
 | **More** | Collections (also imported from Steam), Steam Family, cloud saves to copy, own screenshots |
 
-<!-- screenshots -->
+## Screenshots
+
+Taken with `--demo`, which shows sample data instead of an account. Game artwork belongs to its owners.
+
+![Library](docs/library.jpg)
+
+| | |
+|---|---|
+| ![Page of a game](docs/game.jpg) | ![Store](docs/store.jpg) |
+| ![Downloads](docs/downloads.jpg) | ![Profile](docs/community.jpg) |
+
 
 ## Steam's own pages
 
