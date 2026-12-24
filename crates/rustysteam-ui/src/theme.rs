@@ -5,6 +5,7 @@ use eframe::egui::{
     Stroke, TextStyle, vec2,
 };
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const BACKGROUND: Color32 = Color32::from_rgb(15, 20, 28);
 pub const SIDEBAR: Color32 = Color32::from_rgb(11, 15, 21);
@@ -96,6 +97,54 @@ fn fonts() -> FontDefinitions {
     fonts
 }
 
+/// Fonts for Chinese, Japanese and Korean. They are large, so they are only loaded once such text
+/// has turned up.
+const EAST_ASIAN: &[&str] = &[
+    r"C:\Windows\Fonts\msyh.ttc",
+    r"C:\Windows\Fonts\malgun.ttf",
+    "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+    "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+    "/System/Library/Fonts/PingFang.ttc",
+    "/System/Library/Fonts/AppleSDGothicNeo.ttc",
+];
+
+static NEEDS_EAST_ASIAN: AtomicBool = AtomicBool::new(false);
+static HAS_EAST_ASIAN: AtomicBool = AtomicBool::new(false);
+
+fn is_east_asian(text: &str) -> bool {
+    text.chars().any(|c| {
+        matches!(c, '\u{1100}'..='\u{11ff}' | '\u{2e80}'..='\u{9fff}' | '\u{ac00}'..='\u{d7ff}'
+            | '\u{f900}'..='\u{faff}' | '\u{ff00}'..='\u{ffef}')
+    })
+}
+
+/// To be called with text that somebody else has written.
+pub fn notice_script(text: &str) {
+    if !HAS_EAST_ASIAN.load(Ordering::Relaxed) && is_east_asian(text) {
+        NEEDS_EAST_ASIAN.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Loads further fonts if they are needed by now. Call once per frame.
+pub fn update_fonts(context: &egui::Context) {
+    if !NEEDS_EAST_ASIAN.swap(false, Ordering::Relaxed)
+        || HAS_EAST_ASIAN.swap(true, Ordering::Relaxed)
+    {
+        return;
+    }
+    let mut fonts = fonts();
+    for path in EAST_ASIAN {
+        if let Ok(data) = std::fs::read(path) {
+            let data = Arc::new(FontData::from_owned(data));
+            fonts.font_data.insert((*path).to_owned(), data);
+            for family in fonts.families.values_mut() {
+                family.push((*path).to_owned());
+            }
+        }
+    }
+    context.set_fonts(fonts);
+}
+
 pub fn apply(context: &egui::Context) {
     context.set_fonts(fonts());
     context.set_theme(egui::Theme::Dark);
@@ -146,4 +195,19 @@ pub fn apply(context: &egui::Context) {
         widgets.noninteractive.bg_stroke = Stroke::new(1.0, RAISED);
         widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_are_told_apart() {
+        for text in ["星露谷", "도움", "ヘルプ", "mixed 中"] {
+            assert!(is_east_asian(text), "{text}");
+        }
+        for text in ["Stardew", "Моя", "مرحبا", "“quotes” … ·"] {
+            assert!(!is_east_asian(text), "{text}");
+        }
+    }
 }

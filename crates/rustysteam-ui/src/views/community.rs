@@ -1160,6 +1160,9 @@ fn file(ui: &mut Ui, state: &mut State, images: &mut Images, app_id: u32, id: u6
     let Answer::File(file) = answer.as_ref() else {
         return;
     };
+    for text in [&file.title, &file.description, &file.summary] {
+        theme::notice_script(text);
+    }
     ui.horizontal(|ui| {
         if app_id != 0 && !guide && file.subscribers > 0 {
             subscribe_button(ui, state, app_id, id);
@@ -1225,6 +1228,8 @@ fn guide_text(ui: &mut Ui, state: &mut State, id: u64) {
         return;
     };
     for (title, text) in sections {
+        theme::notice_script(title);
+        theme::notice_script(text);
         ui.add_space(10.0);
         ui.add(Label::new(theme::title(title, 18.0)).wrap());
         ui.add(Label::new(RichText::new(text).size(14.5)).wrap());
@@ -1291,6 +1296,8 @@ fn thread(
         .auto_shrink(false)
         .show(ui, |ui| {
             for post in &thread.posts {
+                theme::notice_script(&post.text);
+                theme::notice_script(&post.author);
                 theme::card().show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.horizontal(|ui| {

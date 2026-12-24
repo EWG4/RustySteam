@@ -274,6 +274,7 @@ impl Group {
 }
 
 fn bubble(ui: &mut Ui, message: &ChatMessage) {
+    theme::notice_script(&message.text);
     const PADDING: Vec2 = vec2(12.0, 8.0);
     let available = ui.available_width();
     let text = egui::RichText::new(&message.text).color(Color32::WHITE);

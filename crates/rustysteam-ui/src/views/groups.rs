@@ -186,6 +186,7 @@ impl GroupsView {
                         });
                         previous = message.sender;
                     }
+                    theme::notice_script(&message.text);
                     ui.add(Label::new(&message.text).wrap());
                 }
             });

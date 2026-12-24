@@ -462,6 +462,7 @@ impl eframe::App for RustySteamApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.apply_appearance(ui.ctx());
+        theme::update_fonts(ui.ctx());
         self.open_web(ui.ctx(), frame);
         let bar = |vertical| {
             egui::Frame::new()

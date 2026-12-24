@@ -14,7 +14,8 @@
 
 ## Why
 
-- **No browser inside.** One native window drawn by egui. No Chromium, no web view, no Node.js.
+- **Light.** One native window drawn by egui, without a Chromium or Node.js of its own. Around 100 MB of
+  memory with a library of 500 games.
 - **Standalone.** Login, library, downloads and chat talk to Steam directly. Games are installed into
   RustySteam's own library, and the official client never has to run or restart for that.
 - **Careful with your account.** Logins are kept only in the credential store of your system.
@@ -34,34 +35,38 @@
 | **Downloads** | Queue, pause and resume, bandwidth limit, retries, speed graph, SHA-1 of every file |
 | **Friends** | Presence, one-to-one chat with history, automatic reconnection |
 | **Steam detection** | Optional: also lists games the official client has installed (read-only) |
+| **Community** | Profile, notifications, inventory, trade offers, market search and prices, Points Shop |
+| **Game hubs** | Workshop with subscriptions, guides, discussions, screenshots and artwork |
+| **Groups** | Group chats: read and write |
+| **Versions** | Public betas, choosing DLC, installers of shared components such as Visual C++ |
+| **More** | Collections (also imported from Steam), Steam Family, cloud saves to copy, own screenshots |
+
+<!-- screenshots -->
+
+## Steam's own pages
+
+Some things can only be done on Steam's website: editing your profile, selling on the market, answering
+trade offers, spending points, posting, managing your family, or voice chat. Buttons for these open
+Steam's page **inside the same window**. It is drawn by the browser component of your system (WebView2 on
+Windows, WebKit on macOS), only exists while it is open, and frees its memory when you close it. On Linux
+these pages open in your browser.
+
+**Buying is different.** Checkout, cart and wallet always open in your own browser, so RustySteam never
+handles payment details.
 
 ## Roadmap
 
-**Native screens for the community.** In v0.1.0 these pages open in your default browser. The plan is to
-bring all of them into RustySteam as native egui screens, without embedding a browser:
-
-- [ ] Profile and badges
-- [ ] Inventory and trading
-- [ ] Community Market
-- [ ] Points Shop
-- [ ] Notifications
-- [ ] Community hubs, guides and discussions
-- [ ] Workshop
-
-**Buying stays on Steam's website.** Checkout, cart and wallet will always open in your browser, so
-RustySteam never handles payment details.
-
-**Also planned or not covered yet:**
-
-- [ ] Steam Cloud saves
-- [ ] In-game overlay
-- [ ] Voice and group chat
-- [ ] Steam Families
-- [ ] Screenshot manager
-- [ ] Steam collections
-- [ ] Game betas, and choosing DLC one by one
-- [ ] Install scripts and shared redistributables, such as Visual C++ and DirectX
+- [x] Native screens for profile, inventory, market, points, notifications, hubs, guides, discussions and
+      Workshop
+- [x] Group chat, Steam Family, collections, cloud saves (reading), game betas, DLC choice, shared
+      components
+- [ ] Synchronizing cloud saves in both directions
+- [ ] Betas that need a password
+- [ ] Changes to the registry from install scripts
 - [ ] Languages other than English
+
+**Only in the official client:** the in-game overlay, and playing games from a Steam Family. Workshop items
+are downloaded by the official client after you subscribe.
 
 ## Build and run
 
@@ -121,6 +126,8 @@ RustySteamLibrary/
 - **Logs** contain no credentials: secret types do not print their content, and every line is scrubbed
   as well.
 - **Payments:** RustySteam never sees them. It opens Steam's website without passing on any login.
+- **Steam's pages in the window** are signed in with a short-lived token that comes over the connection to
+  Steam. They keep nothing after they are closed and have no access to the application.
 - **Downloads:** everything received is treated as untrusted. Sizes are limited, checksums are verified
   and paths cannot leave the game's folder.
 
@@ -144,6 +151,7 @@ access to content without a license.
 | `rustysteam-library` | Managed libraries, launching, metadata, reading the official client's files |
 | `rustysteam-cdn` | Manifests, content servers, decryption, verification, resuming |
 | `rustysteam-friends` | Presence, chat, reconnection |
+| `rustysteam-community` | Profile, inventory, market, points, workshop, discussions, groups, cloud |
 | `rustysteam-store` | Public store data and the picture cache |
 
 Decryption, decompression, hashing and file access run on blocking worker threads, at most one
