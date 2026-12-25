@@ -15,7 +15,7 @@
 - **Light.** One native window drawn by egui, without a Chromium or Node.js of its own. Between 100 and
   130 MB of memory in our measurements on Windows, more while one of Steam's own pages is open.
 - **Standalone.** Login, library, downloads and chat talk to Steam directly. Games are installed into
-  RustySteam's own library, and the official client never has to run or restart for that.
+  Steam's library folders, where Steam finds them too, or into a library of RustySteam's own.
 - **Careful with your account.** Logins are kept only in the credential store of your system.
   Payments happen on Steam's website, in your own browser.
 - **Honest about limits.** Games that need Steam or an anti-cheat service are labelled as such, and
@@ -26,18 +26,23 @@
 | | v0.1.0 |
 | --- | --- |
 | **Sign in** | QR code, or password with Steam Guard (app and e-mail). Optional "Remember me" |
-| **Library** | Owned and installed games, search, filters, favorites, sorting, playtime, achievements, news |
+| **Library** | Owned and installed games, search, filters, favorites, hidden games, notes, playtime, news |
+| **Any game** | Programs from outside Steam in the same library, by button or by dragging them into the window |
+| **Achievements** | All of a game's achievements, with the date you unlocked them and how rare they are |
 | **Install** | Install, update, verify, continue and uninstall in one or more library folders |
-| **Play** | Direct launch of games that do not need Steam, with launch options and playtime |
-| **Store** | Featured, offers, categories, search, wishlist, prices for your country |
-| **Downloads** | Queue, pause and resume, bandwidth limit, retries, speed graph, SHA-1 of every file |
-| **Friends** | Presence, one-to-one chat with history, automatic reconnection |
+| **Play** | Direct launch of games that do not need Steam, with launch options, playtime and desktop shortcuts (Windows) |
+| **Store** | Featured, offers, categories, search, reviews, requirements, DLC, similar games, prices for your country |
+| **Wishlist** | See and change it, and add free games to your account |
+| **Downloads** | Queue, pause and resume, bandwidth limit, retries, automatic updates if you want them, SHA-1 of every file |
+| **Friends** | Presence, one-to-one chat with history, profiles, friend requests by code or address |
 | **Steam detection** | Optional: also lists games the official client has installed (read-only) |
 | **Community** | Profile, notifications, inventory, trade offers, market search and prices, Points Shop |
 | **Game hubs** | Workshop with subscriptions, guides, discussions, screenshots and artwork |
 | **Groups** | Group chats: read and write |
 | **Versions** | Public betas, choosing DLC, installers of shared components such as Visual C++ |
 | **More** | Collections (also imported from Steam), Steam Family, cloud saves to copy, own screenshots |
+| **Controls** | Ctrl+K finds any game, friend or page. Back and forward, right-click menus, F1 lists the shortcuts |
+| **Looks** | Animations that can be turned off, six colours, five sizes |
 
 ## Screenshots
 
@@ -109,7 +114,16 @@ that. The check looks at files and at what the publisher declares, and can be wr
 
 ## Libraries
 
-Every library is a folder named `RustySteamLibrary`:
+In one of Steam's own library folders, games go to `steamapps/common`, like Steam's:
+
+- RustySteam writes the `appmanifest` file by which Steam recognizes the game. Steam only reads it when
+  it starts, so RustySteam closes Steam and starts it again after installing or removing a game there.
+- That waits while a game or a download is running, and does not happen if Steam would ask you to sign in
+  again. You can turn it off in the settings.
+- RustySteam's own index is in `steamapps/rustysteam`. While Steam is updating a game, RustySteam leaves
+  it alone.
+
+Any other folder gets a library that is independent of Steam, named `RustySteamLibrary`:
 
 ```text
 RustySteamLibrary/
@@ -121,8 +135,8 @@ RustySteamLibrary/
 - The index is replaced atomically, and a backup is kept.
 - Uninstalling deletes only files that RustySteam has installed, after showing the exact folder and
   size. Saves, settings and mods in the folder are kept unless you tick a box.
-- Before anything is deleted, the folder is resolved and must be a real folder directly below `games`.
-  Links and `..` are refused.
+- Before anything is deleted, the folder is resolved and must be a real folder directly below
+  `games` or `common`. Links and `..` are refused.
 - Verifying compares every file with its checksum and downloads only the damaged pieces again. If
   there is a newer build, it is installed at the same time.
 

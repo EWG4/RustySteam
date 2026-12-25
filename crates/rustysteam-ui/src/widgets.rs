@@ -1,6 +1,6 @@
 //! Building blocks shared by the pages.
 
-use crate::theme::{self, ACCENT, MUTED, RADIUS, RAISED, TEXT};
+use crate::theme::{self, MUTED, RADIUS, RAISED, TEXT};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, CursorIcon, Id, Mesh, Painter, Pos2, Rect, Response,
     Sense, Shape, Stroke, StrokeKind, Ui, Vec2, pos2, vec2,
@@ -103,8 +103,99 @@ pub fn clickable(response: Response, label: &str) -> Response {
     response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
-fn lighten(color: Color32) -> Color32 {
-    color.lerp_to_gamma(Color32::WHITE, 0.12)
+/// Slows down towards the end.
+fn ease(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(3)
+}
+
+/// From 0 to 1 while the pointer or the keyboard is on something, and back.
+pub fn glow(ui: &Ui, response: &Response) -> f32 {
+    let on = response.enabled() && (response.hovered() || response.has_focus());
+    let id = response.id.with("glow");
+    ui.ctx().animate_bool_with_easing(id, on, ease)
+}
+
+/// From 0 to 1 after `key` has changed, for content that has just appeared.
+pub fn entrance(ui: &Ui, id: Id, key: impl std::hash::Hash + std::fmt::Debug) -> f32 {
+    const SECONDS: f64 = 0.24;
+    if !theme::motion() {
+        return 1.0;
+    }
+    let key = Id::unique(key);
+    let now = ui.input(|input| input.time);
+    let since = ui.data_mut(|data| {
+        let known: &mut (Id, f64) = data.get_temp_mut_or_insert_with(id, || (key, now));
+        if known.0 != key {
+            *known = (key, now);
+        }
+        known.1
+    });
+    let t = ((now - since) / SECONDS) as f32;
+    if t < 1.0 {
+        ui.ctx().request_repaint();
+    }
+    // Never quite empty, which would look like flickering.
+    0.2 + 0.8 * ease(t)
+}
+
+/// A place where something is still being loaded, with light passing over it.
+pub fn skeleton(ui: &Ui, rect: Rect, radius: impl Into<CornerRadius>) {
+    let mut color = RAISED;
+    if theme::motion() && ui.is_rect_visible(rect) {
+        let time = ui.input(|input| input.time);
+        let place = f64::from(rect.center().x + rect.center().y) / 420.0;
+        let wave = ((time * 2.6 - place).sin() * 0.5 + 0.5) as f32;
+        color = theme::SURFACE.lerp_to_gamma(theme::HOVERED, 0.15 + wave * 0.55);
+        let pause = std::time::Duration::from_millis(33);
+        ui.ctx().request_repaint_after(pause);
+    }
+    ui.painter().rect_filled(rect, radius, color);
+}
+
+/// Placeholders for a grid that is still being loaded.
+pub fn skeleton_grid(ui: &mut Ui, min_width: f32, height: impl Fn(f32) -> f32) {
+    const COUNT: usize = 24;
+    tile_grid(ui, COUNT, min_width, height, |ui, _, rect| {
+        skeleton(ui, rect, RADIUS);
+    });
+}
+
+/// A switch with a label. Returns whether it was changed.
+pub fn toggle(ui: &mut Ui, on: &mut bool, label: &str, hint: &str) -> bool {
+    let width = ui.available_width().min(620.0);
+    let (rect, response) = ui.allocate_exact_size(vec2(width, 36.0), Sense::click());
+    let enabled = response.enabled();
+    let state = *on;
+    response
+        .widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, state, label));
+    let response = response.on_hover_cursor(CursorIcon::PointingHand);
+    if response.clicked() {
+        *on = !*on;
+    }
+    let hover = glow(ui, &response);
+    let on_part = ui
+        .ctx()
+        .animate_bool_with_easing(response.id.with("on"), *on, ease);
+    let track = Rect::from_center_size(pos2(rect.left() + 21.0, rect.center().y), vec2(42.0, 22.0));
+    let off = theme::HOVERED.lerp_to_gamma(Color32::WHITE, hover * 0.1);
+    let fill = off.lerp_to_gamma(theme::accent_fill(), on_part);
+    ui.painter().rect_filled(track, 11.0, fill);
+    let knob = pos2(track.left() + 11.0 + on_part * 20.0, track.center().y);
+    ui.painter()
+        .circle_filled(knob, 7.5 + hover, Color32::WHITE);
+    focus_ring(ui, &response, track, 11.0);
+    ui.painter().text(
+        pos2(track.right() + 12.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        theme::body(14.5),
+        TEXT,
+    );
+    let changed = response.clicked();
+    if !hint.is_empty() {
+        response.on_hover_text(hint);
+    }
+    changed
 }
 
 /// A filled button with an icon.
@@ -121,12 +212,12 @@ pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, fill: Color32, height: 
     let response = clickable(response, label);
     let fill = if !ui.is_enabled() {
         RAISED
-    } else if response.hovered() {
-        lighten(fill)
     } else {
-        fill
+        fill.lerp_to_gamma(Color32::WHITE, glow(ui, &response) * 0.14)
     };
-    ui.painter().rect_filled(rect, 8.0, fill);
+    let pressed = response.is_pointer_button_down_on();
+    let shape = if pressed { rect.shrink(1.5) } else { rect };
+    ui.painter().rect_filled(shape, 8.0, fill);
     focus_ring(ui, &response, rect, 8.0);
     let icon_center = pos2(rect.left() + padding + icon_size / 2.0, rect.center().y);
     let color = if ui.is_enabled() {
@@ -149,12 +240,11 @@ pub fn round_button(ui: &Ui, id: Id, center: Pos2, icon: Icon, label: &str, fill
     let radius = 20.0;
     let rect = Rect::from_center_size(center, Vec2::splat(radius * 2.0));
     let response = clickable(ui.interact(rect, id, Sense::click()), label).on_hover_text(label);
-    let fill = if response.hovered() {
-        lighten(fill)
-    } else {
-        fill
-    };
-    ui.painter().circle_filled(center, radius, fill);
+    let hover = glow(ui, &response);
+    let fill = fill.lerp_to_gamma(Color32::WHITE, hover * 0.14);
+    let shown = entrance(ui, id.with("entrance"), "shown");
+    ui.painter()
+        .circle_filled(center, (radius + hover * 2.0) * (0.7 + shown * 0.3), fill);
     focus_ring(ui, &response, rect, radius);
     icon.paint(ui.painter(), center, 15.0, Color32::WHITE);
     response.clicked()
@@ -170,7 +260,11 @@ fn focus_ring(ui: &Ui, response: &Response, rect: Rect, radius: f32) {
 
 /// Toggle in the shape of a pill.
 pub fn chip(ui: &mut Ui, selected: bool, label: &str, hint: &str) -> bool {
-    let fill = if selected { theme::ACCENT_FILL } else { RAISED };
+    let fill = if selected {
+        theme::accent_fill()
+    } else {
+        RAISED
+    };
     let button = egui::Button::new(egui::RichText::new(label).color(TEXT))
         .fill(fill)
         .corner_radius(16);
@@ -208,11 +302,7 @@ pub fn search_field(ui: &mut Ui, text: &mut String, hint: &str, width: f32) -> R
 pub fn wide_button(ui: &mut Ui, label: &str, size: Vec2) -> Response {
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let response = clickable(response, label);
-    let fill = if response.hovered() {
-        lighten(theme::ACCENT_FILL)
-    } else {
-        theme::ACCENT_FILL
-    };
+    let fill = theme::accent_fill().lerp_to_gamma(Color32::WHITE, glow(ui, &response) * 0.14);
     ui.painter().rect_filled(rect, 8.0, fill);
     focus_ring(ui, &response, rect, 8.0);
     ui.painter().text(
@@ -259,8 +349,15 @@ pub fn tile(ui: &Ui, id: Id, rect: Rect, label: &str) -> Response {
 }
 
 pub fn highlight(ui: &Ui, response: &Response, rect: Rect) {
-    if response.hovered() || response.has_focus() {
-        let stroke = Stroke::new(2.0, ACCENT);
+    let shown = glow(ui, response);
+    if shown > 0.0 {
+        for (distance, strength) in [(5.0, 0.10), (3.0, 0.20)] {
+            let stroke = Stroke::new(2.0, theme::accent().gamma_multiply(shown * strength));
+            let radius = f32::from(RADIUS) + distance;
+            ui.painter()
+                .rect_stroke(rect.expand(distance), radius, stroke, StrokeKind::Middle);
+        }
+        let stroke = Stroke::new(2.0, theme::accent().gamma_multiply(shown));
         ui.painter()
             .rect_stroke(rect, RADIUS, stroke, StrokeKind::Outside);
     }
@@ -341,7 +438,7 @@ pub fn empty_state(ui: &mut Ui, icon: Icon, headline: &str, hint: &str) {
         let (area, _) = ui.allocate_exact_size(Vec2::splat(72.0), Sense::hover());
         ui.painter()
             .circle_filled(area.center(), 36.0, theme::SURFACE);
-        icon.paint(ui.painter(), area.center(), 30.0, ACCENT);
+        icon.paint(ui.painter(), area.center(), 30.0, theme::accent());
         ui.add_space(6.0);
         ui.label(theme::title(headline, 20.0));
         ui.label(theme::muted(hint));
@@ -368,23 +465,29 @@ pub fn tab(ui: &mut Ui, label: &str, selected: bool, count: usize) -> bool {
     let size = vec2(text.size().x + badge_width + 20.0, 40.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let response = clickable(response, label);
-    let color = if selected || response.hovered() {
+    let color = if selected {
         TEXT
     } else {
-        MUTED
+        MUTED.lerp_to_gamma(TEXT, glow(ui, &response))
     };
     let at = pos2(rect.left() + 10.0, rect.center().y - text.size().y / 2.0);
     let badge_at = pos2(at.x + text.size().x + 6.0, rect.center().y - 10.0);
     ui.painter().galley(at, text, color);
     if count > 0 {
         let count = count.min(99).to_string();
-        badge(ui.painter(), badge_at, &count, theme::ACCENT_FILL);
+        badge(ui.painter(), badge_at, &count, theme::accent_fill());
     }
-    let shown = ui.ctx().animate_bool(response.id, selected);
-    if shown > 0.0 {
-        let center = pos2(rect.center().x, rect.bottom() - 1.5);
-        let line = Rect::from_center_size(center, vec2((rect.width() - 20.0) * shown, 3.0));
-        ui.painter().rect_filled(line, 1.5, ACCENT);
+    if selected {
+        // One line for all tabs, which glides to the selected one.
+        let glide = |name: &str, target: f32| {
+            let time = if theme::motion() { 0.18 } else { 0.0 };
+            let id = Id::unique(("selected tab", name));
+            ui.ctx().animate_value_with_time(id, target, time)
+        };
+        let left = glide("left", rect.left() + 10.0);
+        let right = glide("right", rect.right() - 10.0);
+        let line = Rect::from_min_max(pos2(left, rect.bottom() - 3.0), pos2(right, rect.bottom()));
+        ui.painter().rect_filled(line, 1.5, theme::accent());
     }
     focus_ring(ui, &response, rect, 6.0);
     response.clicked()
@@ -393,9 +496,13 @@ pub fn tab(ui: &mut Ui, label: &str, selected: bool, count: usize) -> bool {
 /// A bar that fills the rest of the line.
 pub fn progress(ui: &mut Ui, fraction: f32, color: Color32, height: f32) {
     let size = vec2(ui.available_width(), height);
-    let (track, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (track, response) = ui.allocate_exact_size(size, Sense::hover());
+    let time = if theme::motion() { 0.4 } else { 0.0 };
+    let shown = ui
+        .ctx()
+        .animate_value_with_time(response.id, fraction.clamp(0.0, 1.0), time);
     ui.painter().rect_filled(track, height / 2.0, RAISED);
-    let filled = track.with_max_x(track.left() + track.width() * fraction.clamp(0.0, 1.0));
+    let filled = track.with_max_x(track.left() + track.width() * shown);
     ui.painter().rect_filled(filled, height / 2.0, color);
 }
 
@@ -431,6 +538,26 @@ pub fn initial(painter: &Painter, center: Pos2, radius: f32, name: &str, fill: C
     );
 }
 
+/// A picture for something that has none: its first letter on a coloured surface.
+pub fn emblem(ui: &Ui, rect: Rect, radius: impl Into<CornerRadius>, name: &str) {
+    if !ui.is_rect_visible(rect) {
+        return;
+    }
+    // Always the same colour for a name.
+    let sum: usize = name.bytes().map(usize::from).sum();
+    let color = theme::ACCENTS[sum % theme::ACCENTS.len()].2;
+    let color = color.lerp_to_gamma(theme::BACKGROUND, 0.25);
+    ui.painter().rect_filled(rect, radius, color);
+    let letter = name.chars().next().map(|c| c.to_uppercase().to_string());
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        letter.unwrap_or_default(),
+        theme::strong(rect.size().min_elem() * 0.55),
+        Color32::from_white_alpha(220),
+    );
+}
+
 /// Toggles whether something is a favorite. Returns whether it was clicked.
 pub fn star(ui: &mut Ui, selected: bool) -> bool {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(40.0), Sense::click());
@@ -440,14 +567,14 @@ pub fn star(ui: &mut Ui, selected: bool) -> bool {
         "Add to favorites"
     };
     let response = clickable(response, label).on_hover_text(label);
-    let fill = if response.hovered() {
-        theme::HOVERED
-    } else {
-        RAISED
-    };
+    let hover = glow(ui, &response);
+    let fill = RAISED.lerp_to_gamma(theme::HOVERED, hover);
     ui.painter().rect_filled(rect, 8.0, fill);
+    let chosen = ui.ctx().animate_bool(response.id.with("chosen"), selected);
+    // Grows for a moment while it changes.
+    let scale = 1.0 + hover * 0.08 + (chosen * std::f32::consts::PI).sin() * 0.35;
     let point = |index: usize| {
-        let radius = if index.is_multiple_of(2) { 10.0 } else { 4.4 };
+        let radius = if index.is_multiple_of(2) { 10.0 } else { 4.4 } * scale;
         let angle = std::f32::consts::PI * (index as f32 / 5.0 - 0.5);
         rect.center() + vec2(angle.cos(), angle.sin()) * radius
     };

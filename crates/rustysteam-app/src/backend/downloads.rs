@@ -206,6 +206,11 @@ impl Downloads {
         true
     }
 
+    /// Whether nothing is being downloaded or waits for that.
+    pub fn are_idle(&self) -> bool {
+        self.queue.apps().is_empty()
+    }
+
     pub fn pause(&self, app_id: u32, paused: bool) {
         if let Some(handle) = self.handles.get(&app_id) {
             handle
@@ -270,6 +275,8 @@ impl Task {
         self.update.progress.active = 0;
         drop(place);
         self.report(status).await;
+        // Steam may be told about the game now that nothing is being downloaded.
+        let _ = self.internal.send(Internal::LibraryChanged).await;
     }
 
     async fn download_with_retries(&mut self) -> DownloadStatus {
@@ -414,6 +421,12 @@ impl Task {
             ),
             uses_vac: declares_vac(app),
             branch: self.request.branch.clone(),
+            shared_depots: depots
+                .iter()
+                .filter(|depot| depot.source_app != app_id)
+                .map(|depot| depot.id)
+                .collect(),
+            without_dlc: self.request.without_dlc.clone(),
         };
         let files = tracked_files(contents.iter().map(|(manifest, _)| manifest.as_ref()));
         self.update.build_id = Some(build_id);

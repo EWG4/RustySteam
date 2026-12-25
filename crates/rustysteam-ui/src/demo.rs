@@ -41,6 +41,7 @@ pub fn settings() -> Settings {
     let mut settings = Settings::default();
     settings.library_folders.clear();
     settings.favorites.extend([620, 413150]);
+    settings.add_own_game("My chess program".into(), r"D:\Tools\chess.exe".into());
     settings
 }
 
@@ -51,6 +52,7 @@ pub fn is_allowed(command: &Command) -> bool {
         Command::LoadStorefront
             | Command::SearchStore(_)
             | Command::LoadStorePage(_)
+            | Command::LoadExtras { .. }
             | Command::LoadCategories
             | Command::Browse(_)
             | Command::LoadNews(_)
@@ -65,6 +67,7 @@ pub fn is_welcome(event: &Event) -> bool {
         Event::Storefront(_)
             | Event::SearchResults { .. }
             | Event::StorePage { .. }
+            | Event::Extras { .. }
             | Event::Categories(_)
             | Event::BrowseResults { .. }
             | Event::News(_)
@@ -111,6 +114,8 @@ fn storage() -> Storage {
             }],
             uses_vac: false,
             branch: None,
+            shared_depots: Default::default(),
+            without_dlc: Default::default(),
         };
         let path = root.join("games").join(install_dir);
         let library = root.clone();
@@ -345,6 +350,7 @@ pub fn fill(state: &mut State) {
         apps: [620, 322330, 548430].into(),
     }];
     state.take_commands();
+    state.notices.clear();
 }
 
 #[cfg(test)]

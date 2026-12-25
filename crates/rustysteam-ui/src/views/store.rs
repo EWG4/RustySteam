@@ -16,10 +16,23 @@ pub struct StoreView {
     term: String,
     edited_at: f64,
     featured: usize,
+    /// The offer shown before, and when it was replaced.
+    previous: (usize, f64),
     wishlist: bool,
 }
 
+/// How long an offer stays before the next one is shown.
+const BANNER_SECONDS: f64 = 7.0;
+/// How long one offer takes to replace another.
+const BANNER_FADE: f64 = 0.45;
+
 impl StoreView {
+    pub fn search_for(&mut self, term: String) {
+        self.term = term;
+        self.edited_at = 0.0;
+        self.wishlist = false;
+    }
+
     pub fn show(&mut self, ui: &mut Ui, state: &mut State, images: &mut Images) {
         if state.storefront.is_none() {
             state.load_storefront();
@@ -144,8 +157,7 @@ impl StoreView {
             {
                 self.wishlist = true;
                 query = None;
-                state.wishlist = Some(Remote::Loading);
-                state.send(Command::LoadWishlist);
+                state.load_wishlist();
             }
             let discounted = query.is_some_and(|query| query.discounted);
             if widgets::chip(ui, discounted, "On sale", "Only discounted games") {
@@ -232,22 +244,36 @@ impl StoreView {
             return;
         }
         self.featured %= items.len();
+        let now = ui.input(|input| input.time);
         let item = &items[self.featured];
         let size = vec2(ui.available_width(), 300.0);
         let (rect, response) = ui.allocate_exact_size(size, Sense::click());
         let response = widgets::clickable(response, &item.name);
-        let artwork = [
-            crate::images::app_artwork(item.id, rustysteam_store::ArtworkKind::Hero, None),
-            Artwork::Url(item.image.clone(), 460),
-        ];
-        images.paint(ui, rect, &artwork, RADIUS, Color32::WHITE, "");
+        let mut paint = |item: &StoreItem, tint: Color32| {
+            let hero = rustysteam_store::ArtworkKind::Hero;
+            let artwork = [
+                crate::images::app_artwork(item.id, hero, None),
+                Artwork::Url(item.image.clone(), 460),
+            ];
+            images.paint(ui, rect, &artwork, RADIUS, tint, "");
+        };
+        let since = now - self.previous.1;
+        let shown = (since / BANNER_FADE).clamp(0.0, 1.0) as f32;
+        match items.get(self.previous.0) {
+            Some(previous) if shown < 1.0 && theme::motion() => {
+                paint(previous, Color32::WHITE);
+                paint(item, Color32::WHITE.gamma_multiply(shown));
+                ui.ctx().request_repaint();
+            }
+            _ => paint(item, Color32::WHITE),
+        }
         let shade = Rect::from_min_max(pos2(rect.left(), rect.top() + 100.0), rect.max);
         widgets::fade(ui.painter(), shade, theme::BACKGROUND);
         widgets::highlight(ui, &response, rect);
 
         let left = rect.left() + 28.0;
         let at = pos2(left, rect.bottom() - 124.0);
-        widgets::badge(ui.painter(), at, title, theme::ACCENT_FILL);
+        widgets::badge(ui.painter(), at, title, theme::accent_fill());
         let at = pos2(left, rect.bottom() - 98.0);
         let width = rect.width() - 180.0;
         widgets::text_line(ui, at, width, &item.name, theme::strong(32.0), TEXT);
@@ -266,8 +292,29 @@ impl StoreView {
                 step = by;
             }
         }
+        // One dot for each offer.
+        for index in 0..items.len() {
+            let offset = (items.len() - 1 - index) as f32 * 14.0;
+            let center = pos2(rect.right() - 26.0 - offset, rect.top() + 22.0);
+            let id = ui.scope_id().with(("offer", index));
+            let chosen = ui.ctx().animate_bool(id, index == self.featured);
+            let color = Color32::from_white_alpha(90).lerp_to_gamma(Color32::WHITE, chosen);
+            ui.painter()
+                .circle_filled(center, 3.0 + chosen * 1.5, color);
+        }
+        if response.contains_pointer() || !theme::motion() {
+            // Nothing changes while somebody looks at it.
+            self.previous.1 = self.previous.1.max(now - BANNER_FADE);
+        } else if since >= BANNER_SECONDS {
+            step = 1;
+        } else {
+            let left = Duration::from_secs_f64(BANNER_SECONDS - since);
+            ui.ctx().request_repaint_after(left);
+        }
         if step > 0 {
+            self.previous = (self.featured, now);
             self.featured = (self.featured + step) % items.len();
+            ui.ctx().request_repaint();
         } else if response.clicked() {
             state.show_app(item.id);
         }
@@ -276,17 +323,16 @@ impl StoreView {
 }
 
 fn loading(ui: &mut Ui) {
-    ui.vertical_centered(|ui| {
-        ui.add_space(ui.available_height() * 0.35);
-        ui.add(egui::Spinner::new().size(36.0).color(theme::ACCENT));
-    });
+    ui.add_space(6.0);
+    let height = |width: f32| width * 215.0 / 460.0 + 66.0;
+    widgets::skeleton_grid(ui, 220.0, height);
 }
 
 fn shelf(ui: &mut Ui, state: &mut State, images: &mut Images, title: &str, items: &[StoreItem]) {
     tiles(ui, state, images, title, items, SHELF_LENGTH);
 }
 
-fn tiles(
+pub fn tiles(
     ui: &mut Ui,
     state: &mut State,
     images: &mut Images,
@@ -321,7 +367,8 @@ fn store_tile(
     let picture = rect.with_max_y(rect.bottom() - text_height);
     let artwork = [Artwork::Url(item.image.clone(), 460)];
     let corners = widgets::top_corners();
-    images.paint(ui, picture, &artwork, corners, Color32::WHITE, "");
+    let zoom = widgets::glow(ui, &response) * 0.07;
+    images.paint_zoomed(ui, picture, &artwork, corners, Color32::WHITE, "", zoom);
     widgets::highlight(ui, &response, rect);
 
     let left = rect.left() + 12.0;
@@ -347,4 +394,28 @@ fn store_tile(
     if response.clicked() {
         state.show_app(item.id);
     }
+    response.context_menu(|ui| {
+        ui.set_min_width(180.0);
+        if ui.button("Show page").clicked() {
+            state.show_app(item.id);
+            ui.close();
+        }
+        if !in_library && state.is_signed_in() {
+            let wished = state.is_wished(item.id).unwrap_or(false);
+            let label = if wished {
+                "Remove from wishlist"
+            } else {
+                "Add to wishlist"
+            };
+            if ui.button(label).clicked() {
+                state.wish(item.clone(), !wished);
+                ui.close();
+            }
+        }
+        let hint = super::PAYMENT_NOTE;
+        if ui.button("Open on Steam").on_hover_text(hint).clicked() {
+            state.open_web(WebPage::App(item.id));
+            ui.close();
+        }
+    });
 }

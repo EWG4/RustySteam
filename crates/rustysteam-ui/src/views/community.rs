@@ -4,9 +4,7 @@
 use super::{BROWSER_NOTE, PAYMENT_NOTE, format_age, format_bytes};
 use crate::images::Images;
 use crate::state::{Remote, State};
-use crate::theme::{
-    self, ACCENT, ACCENT_FILL, GOOD, MUTED, RADIUS, RAISED, SURFACE, TEXT, WARNING,
-};
+use crate::theme::{self, GOOD, MUTED, RADIUS, RAISED, SURFACE, TEXT, WARNING};
 use crate::web::WebPanel;
 use crate::widgets::{self, Icon};
 use eframe::egui::{
@@ -21,7 +19,7 @@ use std::rc::Rc;
 
 const MENU_WIDTH: f32 = 190.0;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 enum Section {
     #[default]
     Profile,
@@ -205,6 +203,8 @@ impl CommunityView {
                 widgets::empty_state(ui, Icon::Friends, "You are not signed in", hint);
                 return;
             }
+            let shown = widgets::entrance(ui, egui::Id::unique("section"), self.section);
+            ui.multiply_opacity(shown);
             match self.section {
                 Section::Profile => profile(ui, state, images),
                 Section::Notifications => notifications(ui, state, images),
@@ -417,7 +417,7 @@ impl CommunityView {
             website(ui, state, "Spend points", WebPage::Points);
             if let Some(points) = points {
                 let text = format!("{} points", grouped(points));
-                ui.label(theme::title(text, 16.0).color(ACCENT));
+                ui.label(theme::title(text, 16.0).color(theme::accent()));
             }
         });
         ui.horizontal_wrapped(|ui| {
@@ -679,7 +679,7 @@ impl CommunityView {
                     ui.painter().rect_filled(rect, 8.0, fill);
                     let width = rect.width() - 190.0;
                     let at = rect.min + vec2(14.0, 8.0);
-                    let color = if topic.pinned { ACCENT } else { TEXT };
+                    let color = if topic.pinned { theme::accent() } else { TEXT };
                     let font = theme::strong(14.5);
                     widgets::text_line(ui, at, width, &topic.title, font, color);
                     let at = rect.min + vec2(14.0, 28.0);
@@ -784,7 +784,7 @@ impl CommunityView {
             }
             ui.label(theme::title(&name, 17.0));
             let folder = super::backup_folder(&name);
-            let copy = egui::Button::new("Copy to this computer").fill(ACCENT_FILL);
+            let copy = egui::Button::new("Copy to this computer").fill(theme::accent_fill());
             let hint = format!("Into a new folder: {}", folder.display());
             if ui.add(copy).on_hover_text(hint).clicked() {
                 state.act(Action::CopyCloudFiles { app_id, folder });
@@ -830,7 +830,7 @@ impl CommunityView {
             for member in &family.members {
                 let name = person(state, member.steam_id);
                 let text = format!("{name}  ·  {}", member.role);
-                widgets::outlined(ui, &text, ACCENT)
+                widgets::outlined(ui, &text, theme::accent())
                     .on_hover_text(format!("Joined {}", format_age(member.joined)));
             }
             if family.free_spots > 0 {
@@ -911,7 +911,13 @@ fn profile(ui: &mut Ui, state: &mut State, images: &mut Images) {
         } else {
             let radius = face.width() / 2.0;
             let name = &profile.name;
-            widgets::initial(ui.painter(), face.center(), radius, name, ACCENT_FILL);
+            widgets::initial(
+                ui.painter(),
+                face.center(),
+                radius,
+                name,
+                theme::accent_fill(),
+            );
         }
         if let Some(frame) = &profile.avatar_frame {
             let frame = [Artwork::Url(frame.clone(), 224)];
@@ -1035,7 +1041,7 @@ fn notifications(ui: &mut Ui, state: &mut State, images: &mut Images) {
                 ui.label(theme::muted(format_age(entry.time)));
                 if !entry.read {
                     let (dot, _) = ui.allocate_exact_size(Vec2::splat(9.0), Sense::hover());
-                    ui.painter().circle_filled(dot.center(), 4.5, ACCENT);
+                    ui.painter().circle_filled(dot.center(), 4.5, theme::accent());
                 }
             });
             if let Some(app_id) = entry.app_id
@@ -1085,7 +1091,7 @@ fn trade(ui: &mut Ui, state: &State, images: &mut Images, offer: &TradeOffer) {
         };
         ui.horizontal(|ui| {
             ui.label(theme::title(title, 16.0));
-            widgets::outlined(ui, offer.state, ACCENT);
+            widgets::outlined(ui, offer.state, theme::accent());
             ui.label(theme::muted(format_age(offer.created)));
         });
         if !offer.message.is_empty() {
@@ -1251,7 +1257,7 @@ fn subscribe_button(ui: &mut Ui, state: &mut State, app_id: u32, id: u64) {
     let (label, fill) = if subscribed {
         ("Unsubscribe", RAISED)
     } else {
-        ("Subscribe", ACCENT_FILL)
+        ("Subscribe", theme::accent_fill())
     };
     let hint = "The game downloads subscribed items through the official client";
     let button = egui::Button::new(theme::title(label, 14.5)).fill(fill);
@@ -1327,10 +1333,12 @@ fn remote(ui: &mut Ui, state: &mut State, query: &Query) -> Option<Rc<Answer>> {
     match state.ask(query) {
         Remote::Ready(answer) => Some(answer),
         Remote::Loading => {
-            ui.vertical_centered(|ui| {
-                ui.add_space(ui.available_height() * 0.3);
-                ui.add(egui::Spinner::new().size(34.0).color(ACCENT));
-            });
+            const ROWS: usize = 8;
+            for _ in 0..ROWS {
+                let size = vec2(ui.available_width(), 58.0);
+                let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                widgets::skeleton(ui, rect, 8);
+            }
             None
         }
         Remote::Failed(error) => {
@@ -1407,10 +1415,10 @@ fn menu_item(ui: &mut Ui, label: &str, selected: bool, count: usize) -> bool {
     let size = vec2(ui.available_width(), 36.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let response = widgets::clickable(response, label);
-    let fill = match (selected, response.hovered()) {
-        (true, _) => RAISED,
-        (false, true) => SURFACE,
-        (false, false) => Color32::TRANSPARENT,
+    let fill = if selected {
+        RAISED
+    } else {
+        SURFACE.gamma_multiply(widgets::glow(ui, &response))
     };
     ui.painter().rect_filled(rect, 8.0, fill);
     let color = if selected { TEXT } else { MUTED };
@@ -1426,7 +1434,7 @@ fn menu_item(ui: &mut Ui, label: &str, selected: bool, count: usize) -> bool {
     if count > 0 {
         let at = pos2(rect.right() - 34.0, rect.center().y - 10.0);
         let count = count.min(99).to_string();
-        widgets::badge(ui.painter(), at, &count, ACCENT_FILL);
+        widgets::badge(ui.painter(), at, &count, theme::accent_fill());
     }
     response.clicked()
 }
@@ -1452,7 +1460,8 @@ impl Tile<'_> {
             images.paint_over(ui, area.shrink(8.0), &picture);
         } else {
             let corners = widgets::top_corners();
-            images.paint(ui, area, &picture, corners, Color32::WHITE, "");
+            let zoom = widgets::glow(ui, &response) * 0.07;
+            images.paint_zoomed(ui, area, &picture, corners, Color32::WHITE, "", zoom);
         }
         widgets::highlight(ui, &response, rect);
         let width = rect.width() - 16.0;
@@ -1516,7 +1525,7 @@ fn row(
     if !ui.is_rect_visible(rect) {
         return response;
     }
-    let fill = if response.hovered() { RAISED } else { SURFACE };
+    let fill = SURFACE.lerp_to_gamma(RAISED, widgets::glow(ui, &response));
     ui.painter().rect_filled(rect, 8.0, fill);
     let mut left = rect.left() + 14.0;
     if !picture.is_empty() {
@@ -1564,7 +1573,7 @@ pub fn person(state: &State, steam_id: u64) -> String {
 }
 
 /// `1,234,567`.
-fn grouped(number: u64) -> String {
+pub fn grouped(number: u64) -> String {
     let digits = number.to_string();
     let mut text = String::new();
     for (index, digit) in digits.chars().enumerate() {

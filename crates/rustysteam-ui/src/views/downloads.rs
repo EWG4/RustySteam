@@ -1,7 +1,7 @@
 use super::{format_age, format_bytes, format_duration};
 use crate::images::{Images, app_artwork};
 use crate::state::{State, Tab};
-use crate::theme::{self, ACCENT, ACCENT_FILL, BAD, GOOD, MUTED, PLAY, RAISED, WARNING};
+use crate::theme::{self, BAD, GOOD, MUTED, PLAY, RAISED, WARNING};
 use crate::widgets::{self, Icon};
 use eframe::egui::{self, Color32, ScrollArea, Sense, Shape, Stroke, Ui, pos2, vec2};
 use rustysteam_app::backend::{Command, DownloadStatus, DownloadUpdate};
@@ -19,6 +19,7 @@ pub fn show(ui: &mut Ui, state: &mut State, images: &mut Images) {
         });
     });
     ui.add_space(6.0);
+    all_at_once(ui, state);
     if state.downloads.is_empty() && state.settings.history.is_empty() {
         let hint = "Open a game you own and choose Install.";
         widgets::empty_state(ui, Icon::Download, "No downloads", hint);
@@ -52,6 +53,46 @@ pub fn show(ui: &mut Ui, state: &mut State, images: &mut Images) {
     });
     downloads.retain(|item| Some(item.app_id) != removed);
     state.downloads = downloads;
+}
+
+/// Buttons for everything that is running or could be updated.
+fn all_at_once(ui: &mut Ui, state: &mut State) {
+    let running = state.downloads.iter();
+    let running = running.filter(|item| item.status == DownloadStatus::Running);
+    let running: Vec<_> = running
+        .map(|item| (item.app_id, item.progress.phase == Phase::Paused))
+        .collect();
+    let outdated = state.outdated();
+    if running.is_empty() && outdated.is_empty() {
+        return;
+    }
+    ui.horizontal(|ui| {
+        if !outdated.is_empty() {
+            let label = format!("Update all ({})", outdated.len());
+            let button =
+                widgets::icon_button(ui, Icon::Download, &label, theme::accent_fill(), 34.0);
+            if button.clicked() {
+                for app_id in outdated {
+                    state.enqueue(app_id, None);
+                }
+            }
+        }
+        for (paused, icon, label) in [
+            (true, Icon::Pause, "Pause all"),
+            (false, Icon::Play, "Resume all"),
+        ] {
+            let affected = || running.iter().filter(|(_, is_paused)| *is_paused != paused);
+            if affected().next().is_some()
+                && widgets::icon_button(ui, icon, label, RAISED, 34.0).clicked()
+            {
+                for (app_id, _) in affected() {
+                    let app_id = *app_id;
+                    state.send(Command::PauseDownload { app_id, paused });
+                }
+            }
+        }
+    });
+    ui.add_space(4.0);
 }
 
 /// Parallel transfers and bandwidth.
@@ -169,7 +210,7 @@ fn buttons(
         let paused = running && item.progress.phase == Phase::Paused;
         ui.add_enabled_ui(running, |ui| {
             let (icon, label, fill) = if paused {
-                (Icon::Play, "Resume", ACCENT_FILL)
+                (Icon::Play, "Resume", theme::accent_fill())
             } else {
                 (Icon::Pause, "Pause", RAISED)
             };
@@ -185,7 +226,9 @@ fn buttons(
         if widgets::icon_button(ui, Icon::Play, "Play", PLAY, 34.0).clicked() {
             state.play(app_id);
         }
-    } else if widgets::icon_button(ui, Icon::Download, "Continue", ACCENT_FILL, 34.0).clicked() {
+    } else if widgets::icon_button(ui, Icon::Download, "Continue", theme::accent_fill(), 34.0)
+        .clicked()
+    {
         state.download(app_id, None);
     }
     remove
@@ -234,7 +277,7 @@ fn status(ui: &mut Ui, state: &State, item: &DownloadUpdate) {
     let finished = matches!(item.status, DownloadStatus::Finished { .. });
     if progress.bytes_done > 0 && !finished {
         let paused = progress.phase == Phase::Paused || item.status == DownloadStatus::Stopped;
-        let color = if paused { MUTED } else { ACCENT };
+        let color = if paused { MUTED } else { theme::accent() };
         ui.horizontal(|ui| {
             let percent = format!("{:.0} %", progress.fraction() * 100.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -258,7 +301,7 @@ fn status(ui: &mut Ui, state: &State, item: &DownloadUpdate) {
 fn graph(ui: &mut Ui, state: &State, item: &DownloadUpdate) {
     ui.horizontal(|ui| {
         for (label, speed, color) in [
-            ("Network", item.progress.speed, ACCENT),
+            ("Network", item.progress.speed, theme::accent()),
             ("Disk", item.progress.disk_speed, GOOD),
         ] {
             // Fixed width, so that nothing moves while the figures change.
@@ -282,6 +325,21 @@ fn graph(ui: &mut Ui, state: &State, item: &DownloadUpdate) {
         let peak = peak.unwrap_or_default().max(1) as f32;
         let area = rect.shrink(5.0);
         let step = area.width() / samples.len().saturating_sub(1).max(1) as f32;
+        // The area below the line, fading towards the bottom.
+        let mut mesh = egui::Mesh::default();
+        let strong = theme::accent().gamma_multiply(0.35);
+        for (index, sample) in samples.iter().enumerate() {
+            let x = area.left() + index as f32 * step;
+            let top = area.bottom() - sample.0 as f32 / peak * area.height();
+            mesh.colored_vertex(pos2(x, top), strong);
+            mesh.colored_vertex(pos2(x, area.bottom()), Color32::TRANSPARENT);
+            if index > 0 {
+                let last = index as u32 * 2 + 1;
+                mesh.add_triangle(last - 3, last - 2, last - 1);
+                mesh.add_triangle(last - 2, last - 1, last);
+            }
+        }
+        ui.painter().add(mesh);
         let curve = |value: fn(&(u64, u64)) -> u64, color| {
             let points = samples.iter().enumerate().map(|(index, sample)| {
                 let height = value(sample) as f32 / peak * area.height();
@@ -291,7 +349,7 @@ fn graph(ui: &mut Ui, state: &State, item: &DownloadUpdate) {
                 .add(Shape::line(points.collect(), Stroke::new(1.6, color)));
         };
         curve(|sample| sample.1, GOOD.gamma_multiply(0.7));
-        curve(|sample| sample.0, ACCENT);
+        curve(|sample| sample.0, theme::accent());
     });
 }
 

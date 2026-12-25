@@ -24,6 +24,8 @@ methods! {
     MarkRead = "SteamNotification.MarkNotificationsRead#1";
     GetPoints = "LoyaltyRewards.GetSummary#1";
     QueryRewards = "LoyaltyRewards.QueryRewardItems#1";
+    AddToWishlist = "Wishlist.AddToWishlist#1";
+    RemoveFromWishlist = "Wishlist.RemoveFromWishlist#1";
 }
 
 /// Where profile decorations and point shop pictures are.
@@ -122,6 +124,66 @@ pub async fn profile(session: &CmSession, steam_id: u64) -> Result<Profile> {
         profile.level = level.player_level();
     }
     Ok(profile)
+}
+
+/// Puts an app on the wishlist, or takes it off.
+pub async fn wish(session: &CmSession, app_id: u32, on: bool) -> Result<()> {
+    let request = Fields::default().with_number(1, app_id);
+    if on {
+        session.call_raw::<AddToWishlist>(request).await?;
+    } else {
+        session.call_raw::<RemoveFromWishlist>(request).await?;
+    }
+    Ok(())
+}
+
+/// Who is meant by a friend code, a Steam ID or the address of a profile.
+pub async fn find_person(web: &WebClient, text: &str) -> Result<u64> {
+    const MAX_PAGE: usize = 1 << 20;
+    let unknown = CommunityError::Response("nobody was found with that code or address");
+    let name = match named(text) {
+        Some(Named::Id(id)) => return Ok(id),
+        Some(Named::Custom(name)) => name,
+        None => return Err(unknown),
+    };
+    let url = format!("https://steamcommunity.com/id/{name}/");
+    let page = web.get(&url, &[("xml", "1")], MAX_PAGE).await?;
+    let page = String::from_utf8_lossy(&page);
+    let id = page.split("<steamID64>").nth(1);
+    let id = id.and_then(|rest| rest.split('<').next()?.parse().ok());
+    id.ok_or(unknown)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Named {
+    Id(u64),
+    /// The name in the address of a profile, chosen by its owner.
+    Custom(String),
+}
+
+fn named(text: &str) -> Option<Named> {
+    let text = text.trim().trim_end_matches('/');
+    let address = text.trim_start_matches("https://");
+    let address = address.trim_start_matches("http://");
+    let address = address.trim_start_matches("www.");
+    let part = match address.strip_prefix("steamcommunity.com/") {
+        Some(path) => match path.split_once('/')? {
+            ("profiles", id) => return Some(Named::Id(id.split('/').next()?.parse().ok()?)),
+            ("id", name) => name.split('/').next()?,
+            _ => return None,
+        },
+        None => address,
+    };
+    if let Ok(number) = part.parse::<u64>() {
+        // Friend codes are the lower half of a Steam ID.
+        return Some(Named::Id(match u32::try_from(number) {
+            Ok(0) => return None,
+            Ok(code) => steam_id(code),
+            Err(_) => number,
+        }));
+    }
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-');
+    (!part.is_empty() && part.chars().all(is_plain)).then(|| Named::Custom(part.to_owned()))
 }
 
 // --- Inventory ----------------------------------------------------------------------------------
@@ -589,6 +651,30 @@ pub async fn family(session: &CmSession) -> Result<Option<Family>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn people_are_recognized() {
+        let id = 76_561_197_960_265_729;
+        for text in [
+            "1",
+            "76561197960265729",
+            " https://steamcommunity.com/profiles/76561197960265729/ ",
+        ] {
+            assert_eq!(named(text), Some(Named::Id(id)), "{text}");
+        }
+        let custom = Some(Named::Custom("some_name".into()));
+        assert_eq!(named("steamcommunity.com/id/some_name/"), custom);
+        assert_eq!(named("some_name"), custom);
+        for bad in [
+            "",
+            "0",
+            "https://evil.example/x",
+            "a b",
+            "steamcommunity.com/app/1",
+        ] {
+            assert_eq!(named(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn offers_get_their_items() {

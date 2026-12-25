@@ -3,11 +3,15 @@
 use crate::error::{LibraryError, Result};
 use rustysteam_proto::kv::{self, Object, Value};
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 use std::path::{Component, Path};
 
 /// Bit in `StateFlags` for an app that is complete and up to date or merely outdated.
 const FULLY_INSTALLED: u32 = 4;
 const UPDATE_REQUIRED: u32 = 2;
+/// Bits that are set while the client changes an app's files, or has stopped halfway: update
+/// running, paused and started, uninstalling, and the stages from reconfiguring to committing.
+const BUSY: u32 = 0x007F_0F00;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstalledDepot {
@@ -79,6 +83,104 @@ impl AppManifest {
     pub fn needs_update(&self) -> bool {
         self.state_flags & UPDATE_REQUIRED != 0
     }
+
+    /// Whether the official client is changing the app's files.
+    pub fn is_busy(&self) -> bool {
+        self.state_flags & BUSY != 0
+    }
+}
+
+/// What the official client has to know about an app that is completely installed.
+pub(crate) struct Registration<'a> {
+    pub app_id: u32,
+    pub name: &'a str,
+    pub install_dir: &'a str,
+    pub build_id: u32,
+    pub size: u64,
+    pub depots: Vec<InstalledDepot>,
+    pub language: &'a str,
+    pub branch: Option<&'a str>,
+    pub without_dlc: Vec<u32>,
+    pub updated_at: u64,
+    pub last_played: u64,
+    /// SteamID of the account that has installed it.
+    pub owner: Option<u64>,
+    /// When the client updates the app, by its own numbering.
+    pub auto_update: u32,
+}
+
+impl Registration<'_> {
+    pub fn to_text(&self) -> String {
+        let mut text = String::from("\"AppState\"\n{\n");
+        let mut line = |depth: usize, key: &str, value: &str| {
+            let value: String = value
+                .chars()
+                .filter(|c| !c.is_control())
+                .flat_map(|c| {
+                    matches!(c, '"' | '\\')
+                        .then_some('\\')
+                        .into_iter()
+                        .chain([c])
+                })
+                .collect();
+            let _ = writeln!(text, "{}\"{key}\"\t\t\"{value}\"", "\t".repeat(depth));
+        };
+        line(1, "appid", &self.app_id.to_string());
+        line(1, "Universe", "1");
+        line(1, "name", self.name);
+        line(1, "StateFlags", &FULLY_INSTALLED.to_string());
+        line(1, "installdir", self.install_dir);
+        line(1, "LastUpdated", &self.updated_at.to_string());
+        line(1, "LastPlayed", &self.last_played.to_string());
+        line(1, "SizeOnDisk", &self.size.to_string());
+        line(1, "StagingSize", "0");
+        line(1, "buildid", &self.build_id.to_string());
+        if let Some(owner) = self.owner {
+            line(1, "LastOwner", &owner.to_string());
+        }
+        for key in [
+            "UpdateResult",
+            "BytesToDownload",
+            "BytesDownloaded",
+            "BytesToStage",
+            "BytesStaged",
+        ] {
+            line(1, key, "0");
+        }
+        line(1, "TargetBuildID", &self.build_id.to_string());
+        line(1, "AutoUpdateBehavior", &self.auto_update.to_string());
+        text.push_str("\t\"InstalledDepots\"\n\t{\n");
+        for depot in &self.depots {
+            let _ = write!(
+                text,
+                "\t\t\"{}\"\n\t\t{{\n\t\t\t\"manifest\"\t\t\"{}\"\n\t\t\t\"size\"\t\t\"{}\"\n",
+                depot.id, depot.manifest, depot.size
+            );
+            if let Some(dlc) = depot.dlc_app {
+                let _ = writeln!(text, "\t\t\t\"dlcappid\"\t\t\"{dlc}\"");
+            }
+            text.push_str("\t\t}\n");
+        }
+        text.push_str("\t}\n");
+        let without: Vec<_> = self.without_dlc.iter().map(u32::to_string).collect();
+        for section in ["UserConfig", "MountedConfig"] {
+            let _ = write!(text, "\t\"{section}\"\n\t{{\n");
+            let values = [
+                ("language", self.language),
+                ("BetaKey", self.branch.unwrap_or_default()),
+                ("DisabledDLC", &without.join(",")),
+            ];
+            for (key, value) in values {
+                let plain = value.replace(['"', '\\', '\n', '\r'], "");
+                if !plain.is_empty() {
+                    let _ = writeln!(text, "\t\t\"{key}\"\t\t\"{plain}\"");
+                }
+            }
+            text.push_str("\t}\n");
+        }
+        text.push_str("}\n");
+        text
+    }
 }
 
 fn installed_depot(id: u32, value: &Value) -> Option<InstalledDepot> {
@@ -145,6 +247,51 @@ mod tests {
                 dlc_app: None,
             }]
         );
+        Ok(())
+    }
+
+    #[test]
+    fn a_registration_can_be_read_back() -> Result<()> {
+        let depots = vec![
+            InstalledDepot {
+                id: 11,
+                manifest: u64::MAX,
+                size: 7,
+                dlc_app: None,
+            },
+            InstalledDepot {
+                id: 12,
+                manifest: 5,
+                size: 1,
+                dlc_app: Some(99),
+            },
+        ];
+        let text = Registration {
+            app_id: 10,
+            name: "A \"quoted\" \\ name",
+            install_dir: "Game",
+            build_id: 3,
+            size: 8,
+            depots: depots.clone(),
+            language: "english",
+            branch: Some("beta"),
+            without_dlc: vec![98, 97],
+            updated_at: 1,
+            last_played: 2,
+            owner: Some(4),
+            auto_update: 1,
+        }
+        .to_text();
+        let app = AppManifest::parse(&text)?;
+        assert_eq!((app.app_id, app.build_id, app.size_on_disk), (10, 3, 8));
+        assert_eq!(app.name, "A \"quoted\" \\ name");
+        assert_eq!((app.install_dir.as_str(), app.last_played), ("Game", 2));
+        assert_eq!(app.depots, depots);
+        assert!(app.is_installed() && !app.needs_update() && !app.is_busy());
+        let document = kv::parse_text(&text)?;
+        let config = document.path(&["AppState", "UserConfig"]).unwrap();
+        assert_eq!(config.text("BetaKey"), Some("beta"));
+        assert_eq!(config.text("DisabledDLC"), Some("98,97"));
         Ok(())
     }
 

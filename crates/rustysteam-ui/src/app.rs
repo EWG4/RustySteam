@@ -3,9 +3,10 @@
 use crate::Place;
 use crate::demo;
 use crate::images::Images;
-use crate::state::{LoginStep, State, Tab};
+use crate::state::{Dialog, LoginStep, State, Tab};
 use crate::theme;
 use crate::tray::{Tray, TrayEvent};
+use crate::views::palette::{self, Palette, Target};
 use crate::views::{self, format_bytes};
 use crate::web::{WebEvent, WebPanel};
 use crate::widgets;
@@ -31,7 +32,11 @@ pub struct RustySteamApp {
     demo: bool,
     tray: Option<Tray>,
     quitting: bool,
-    applied: Option<(f32, bool)>,
+    applied: Option<(f32, bool, usize)>,
+    /// Where the user has been, and what they went back from.
+    visited: (Vec<Spot>, Vec<Spot>),
+    spot: Spot,
+    palette: Palette,
     auth: views::auth::AuthView,
     library: views::library::LibraryView,
     store: views::store::StoreView,
@@ -42,6 +47,12 @@ pub struct RustySteamApp {
     friends: views::friends::FriendsView,
     settings: views::settings::SettingsView,
 }
+
+/// A page, and the game that is open on it.
+type Spot = (Tab, Option<u32>);
+
+/// How many places can be returned to.
+const MAX_VISITED: usize = 50;
 
 /// Redraws the window when the backend has news.
 fn waker(context: &egui::Context) -> rustysteam_app::backend::Waker {
@@ -75,6 +86,9 @@ impl RustySteamApp {
                 .ok(),
             quitting: false,
             applied: None,
+            visited: Default::default(),
+            spot: Default::default(),
+            palette: Default::default(),
             auth: Default::default(),
             library: Default::default(),
             store: Default::default(),
@@ -99,6 +113,10 @@ impl RustySteamApp {
             }
         } else if let Some(app_id) = place.app {
             self.state.show_app(app_id);
+        }
+        if let Some(app_id) = place.play {
+            self.state.pending_play = Some(app_id);
+            self.state.play_pending();
         }
         if let Some(page) = place.page {
             self.state.open_web(page);
@@ -157,13 +175,147 @@ impl RustySteamApp {
 
     /// Size and animations, when they have been changed.
     fn apply_appearance(&mut self, context: &egui::Context) {
-        let wanted = (self.state.settings.scale, self.state.settings.animations);
+        let settings = &self.state.settings;
+        let wanted = (settings.scale, settings.animations, settings.accent);
         if self.applied != Some(wanted) {
             self.applied = Some(wanted);
             context.set_zoom_factor(wanted.0);
-            context.all_styles_mut(|style| {
-                style.animation_time = if wanted.1 { 0.12 } else { 0.0 };
-            });
+            theme::set_appearance(context, wanted.2, wanted.1);
+        }
+    }
+
+    /// Remembers where the user was, for going back.
+    fn track(&mut self) {
+        let spot = (self.tab, self.state.open_app);
+        if spot != self.spot {
+            let (back, forward) = &mut self.visited;
+            if back.len() == MAX_VISITED {
+                back.remove(0);
+            }
+            back.push(self.spot);
+            forward.clear();
+            self.spot = spot;
+        }
+    }
+
+    /// Returns to the previous place, or to the one that was left by that.
+    fn travel(&mut self, forward: bool) {
+        if self.web.take().is_some() && !forward {
+            return;
+        }
+        let (back, ahead) = &mut self.visited;
+        let (from, to) = if forward {
+            (ahead, back)
+        } else {
+            (back, ahead)
+        };
+        if let Some(spot) = from.pop() {
+            to.push(self.spot);
+            self.spot = spot;
+            self.tab = spot.0;
+            self.state.open_app = None;
+            if let Some(app_id) = spot.1 {
+                self.state.show_app(app_id);
+            }
+        } else if !forward {
+            self.state.open_app = None;
+            self.spot = (self.tab, None);
+        }
+    }
+
+    fn shortcuts(&mut self, context: &egui::Context) {
+        use egui::{Key, Modifiers, PointerButton};
+        if self.state.dialog.is_some() {
+            return;
+        }
+        let pressed = |modifiers, key| context.input_mut(|input| input.consume_key(modifiers, key));
+        if pressed(Modifiers::COMMAND, Key::K) {
+            self.palette.toggle();
+        }
+        if self.palette.is_open() {
+            return;
+        }
+        let digits = [
+            Key::Num1,
+            Key::Num2,
+            Key::Num3,
+            Key::Num4,
+            Key::Num5,
+            Key::Num6,
+        ];
+        for (tab, key) in Tab::ALL.into_iter().zip(digits) {
+            if pressed(Modifiers::COMMAND, key) {
+                self.open_tab(tab);
+            }
+        }
+        if pressed(Modifiers::COMMAND, Key::Comma) {
+            self.open_tab(Tab::Settings);
+        }
+        if pressed(Modifiers::NONE, Key::F1) {
+            self.state.dialog = Some(Dialog::Shortcuts);
+        }
+        if pressed(Modifiers::NONE, Key::F11) {
+            let full = context.input(|input| input.viewport().fullscreen.unwrap_or(false));
+            context.send_viewport_cmd(ViewportCommand::Fullscreen(!full));
+        }
+        let typing = context.egui_wants_keyboard_input();
+        let button = |button| context.input(|input| input.pointer.button_pressed(button));
+        if pressed(Modifiers::ALT, Key::ArrowLeft)
+            || button(PointerButton::Extra1)
+            || (!typing && self.state.open_app.is_some() && pressed(Modifiers::NONE, Key::Escape))
+        {
+            self.travel(false);
+        }
+        if pressed(Modifiers::ALT, Key::ArrowRight) || button(PointerButton::Extra2) {
+            self.travel(true);
+        }
+    }
+
+    fn go_to(&mut self, target: Target) {
+        self.state.dialog = palette::dialog(&target);
+        match target {
+            Target::App(app_id) => {
+                self.open_tab(Tab::Library);
+                self.state.show_app(app_id);
+            }
+            Target::Friend(id) => {
+                self.open_tab(Tab::Friends);
+                self.state.open_chat = Some(id);
+            }
+            Target::Tab(tab) => self.open_tab(tab),
+            Target::Section(name) => {
+                self.open_tab(Tab::Community);
+                self.community.go(&mut self.state, name, None);
+            }
+            Target::SearchStore(term) => {
+                self.open_tab(Tab::Store);
+                self.store.search_for(term);
+            }
+            Target::AddGame | Target::AddFriend | Target::Shortcuts => {}
+        }
+    }
+
+    /// Programs that are dragged into the window.
+    fn take_dropped(&mut self, context: &egui::Context) {
+        let dropped = context.input(|input| input.raw.dropped_files.clone());
+        let mut programs = dropped.iter().map(|file| file.path().to_owned());
+        if let Some(program) = programs.find(|path| path.is_file()) {
+            self.state.offer_program(program);
+        }
+        let hovering = context.input(|input| !input.raw.hovered_files.is_empty());
+        if hovering {
+            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("drop"));
+            let painter = context.layer_painter(layer);
+            let screen = context.content_rect();
+            painter.rect_filled(screen, 0.0, egui::Color32::from_black_alpha(170));
+            let text = "Drop a program to add it to your library";
+            painter.text(
+                screen.center(),
+                Align2::CENTER_CENTER,
+                text,
+                theme::strong(24.0),
+                theme::TEXT,
+            );
         }
     }
 
@@ -189,6 +341,12 @@ impl RustySteamApp {
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 self.account(ui);
+                ui.add_space(4.0);
+                let find = widgets::icon_button(ui, widgets::Icon::Search, "", theme::RAISED, 34.0);
+                let hint = "Find games, friends and pages (Ctrl+K)";
+                if find.on_hover_text(hint).clicked() {
+                    self.palette.toggle();
+                }
             });
         });
     }
@@ -239,7 +397,7 @@ impl RustySteamApp {
             avatar.center(),
             15.0,
             &name,
-            theme::ACCENT_FILL,
+            theme::accent_fill(),
         );
         let dot = match persona {
             PersonaState::Offline | PersonaState::Invisible => theme::MUTED,
@@ -292,7 +450,7 @@ impl RustySteamApp {
                     let (bar, response) = ui.allocate_exact_size(vec2(160.0, 6.0), Sense::click());
                     ui.painter().rect_filled(bar, 3.0, theme::RAISED);
                     let done = bar.with_max_x(bar.left() + bar.width() * progress.fraction());
-                    ui.painter().rect_filled(done, 3.0, theme::ACCENT);
+                    ui.painter().rect_filled(done, 3.0, theme::accent());
                     let mut text = format!("{}  {:.0} %", item.name, progress.fraction() * 100.0);
                     if progress.speed > 0 {
                         text += &format!("  ·  {}/s", format_bytes(progress.speed));
@@ -351,8 +509,17 @@ impl RustySteamApp {
             .anchor(Align2::RIGHT_BOTTOM, vec2(-20.0, -48.0))
             .order(egui::Order::Tooltip)
             .show(context, |ui| {
-                for (index, (text, _)) in self.state.notices.iter().enumerate() {
-                    let stroke = egui::Stroke::new(1.0, theme::ACCENT_FILL);
+                for (index, (text, since)) in self.state.notices.iter().enumerate() {
+                    // Comes and goes smoothly.
+                    let age = since.map_or(0.0, |since| now - since);
+                    let left = NOTICE_SECONDS - age;
+                    let shown = (age.min(left) / 0.25).clamp(0.0, 1.0) as f32;
+                    let shown = if theme::motion() { shown } else { 1.0 };
+                    ui.set_opacity(shown);
+                    if shown < 1.0 {
+                        context.request_repaint();
+                    }
+                    let stroke = egui::Stroke::new(1.0, theme::accent_fill());
                     let frame = theme::card().fill(theme::RAISED).stroke(stroke);
                     frame.show(ui, |ui| {
                         ui.set_max_width(380.0);
@@ -393,7 +560,7 @@ impl RustySteamApp {
     /// Returns the panel unless it was closed.
     fn show_web(&mut self, ui: &mut egui::Ui, mut panel: WebPanel) -> Option<WebPanel> {
         let event = panel.show(ui);
-        if self.state.dialog.is_some() {
+        if self.state.dialog.is_some() || self.palette.is_open() {
             panel.set_visible(false);
         }
         if let Some(address) = panel.take_payment() {
@@ -416,6 +583,13 @@ impl RustySteamApp {
             self.auth.show(ui, state);
             return;
         }
+        // The library fades its own content, so that the list of games stays.
+        let key = (
+            self.tab,
+            state.open_app.filter(|_| self.tab != Tab::Library),
+        );
+        let shown = widgets::entrance(ui, egui::Id::unique("page"), key);
+        ui.multiply_opacity(shown);
         match (state.open_app, self.tab) {
             (_, Tab::Library) => self.library.show(ui, state, images, &mut self.app_page),
             (Some(app_id), _) => self.app_page.show(ui, state, images, app_id),
@@ -458,12 +632,20 @@ impl eframe::App for RustySteamApp {
                 self.go(place);
             }
         }
+        self.state.take_picked();
+        if std::mem::take(&mut self.state.attention)
+            && !context.input(|input| input.viewport().focused.unwrap_or(true))
+        {
+            let kind = egui::UserAttentionType::Informational;
+            context.send_viewport_cmd(ViewportCommand::RequestUserAttention(kind));
+        }
         self.handle_closing(context);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.apply_appearance(ui.ctx());
         theme::update_fonts(ui.ctx());
+        self.shortcuts(ui.ctx());
         self.open_web(ui.ctx(), frame);
         let bar = |vertical| {
             egui::Frame::new()
@@ -489,11 +671,21 @@ impl eframe::App for RustySteamApp {
                 Some(panel) => self.web = self.show_web(ui, panel),
                 None => self.content(ui),
             });
-        views::dialogs::show(ui.ctx(), &mut self.state);
+        views::dialogs::show(ui.ctx(), &mut self.state, &mut self.images);
+        let context = ui.ctx().clone();
+        if let Some(target) = self.palette.show(&context, &self.state, &mut self.images) {
+            self.go_to(target);
+        }
+        self.take_dropped(&context);
         self.notices(ui.ctx());
 
         if let Some(tab) = self.state.go_to.take() {
             self.open_tab(tab);
+        }
+        if std::mem::take(&mut self.state.go_back) {
+            self.travel(false);
+        } else {
+            self.track();
         }
         // An open chat only counts as read while it is visible.
         if self.tab != Tab::Friends {

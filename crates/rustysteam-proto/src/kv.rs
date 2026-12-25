@@ -266,7 +266,7 @@ impl<'a> Cursor<'a> {
         let bytes = self
             .data
             .get(self.pos..)
-            .and_then(|rest| rest.first_chunk::<N>())
+            .and_then(<[u8]>::first_chunk::<N>)
             .ok_or_else(|| self.error("unexpected end of data"))?;
         self.pos += N;
         Ok(*bytes)

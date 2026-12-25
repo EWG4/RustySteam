@@ -2,13 +2,13 @@
 
 use crate::error::{Result, StoreError};
 use crate::model::{
-    self, AppPage, Listing, NewsItem, RawItem, RawShelf, RawStorefront, Shelf, StoreItem,
+    self, AppPage, Extras, Listing, NewsItem, RawItem, RawShelf, RawStorefront, Shelf, StoreItem,
     Storefront, Tag,
 };
 use std::collections::HashSet;
 use std::sync::{Arc, PoisonError, RwLock};
 use std::time::Duration;
-use tracing::warn;
+use tracing::{debug, warn};
 
 const STORE: &str = "https://store.steampowered.com";
 const API: &str = "https://api.steampowered.com";
@@ -97,6 +97,51 @@ impl StoreClient {
         model::page(app_id, &body)?.ok_or(StoreError::NotFound(app_id))
     }
 
+    /// Reviews, players, DLC and similar apps. Whatever cannot be loaded is left out.
+    pub async fn extras(&self, app_id: u32, dlc: &[u32]) -> Extras {
+        /// How many DLC and similar apps are looked up.
+        const RELATED: usize = 12;
+        let id = app_id.to_string();
+        let reviews = async {
+            let url = format!("{STORE}/ajaxappreviews/{id}");
+            let query = [
+                ("use_review_quality", "1"),
+                ("review_type", "all"),
+                ("language", "english"),
+                ("json", "1"),
+            ];
+            let body = self.get(&url, &query).await?;
+            Ok::<_, StoreError>(model::reviews(&body)?)
+        };
+        let players = async {
+            let url = format!("{API}/ISteamUserStats/GetNumberOfCurrentPlayers/v1/");
+            let body = self.get(&url, &[("appid", &id)]).await?;
+            Ok::<_, StoreError>(model::players(&body)?)
+        };
+        let similar = async {
+            let url = format!("{STORE}/recommended/morelike/app/{id}/");
+            let body = self.get(&url, &[("l", "english")]).await?;
+            let mut ids = model::ids_in(&String::from_utf8_lossy(&body));
+            ids.retain(|other| *other != app_id);
+            ids.truncate(RELATED);
+            self.items(&ids).await
+        };
+        let dlc = &dlc[..dlc.len().min(RELATED)];
+        let (reviews, players, similar, dlc) =
+            tokio::join!(reviews, players, similar, self.items(dlc));
+        let missing = |error: StoreError| debug!(app_id, %error, "a part of the page is missing");
+        let (score, reviews) = reviews
+            .inspect_err(|e| debug!(app_id, %e, "no reviews"))
+            .unwrap_or_default();
+        Extras {
+            score,
+            reviews,
+            players: players.map_err(missing).ok().flatten(),
+            dlc: dlc.map_err(missing).unwrap_or_default(),
+            similar: similar.map_err(missing).unwrap_or_default(),
+        }
+    }
+
     /// Items are still useful without prices, so failures are only logged.
     async fn add_prices(&self, items: Vec<&mut StoreItem>) {
         if items.is_empty() {
@@ -170,6 +215,9 @@ impl StoreClient {
 
     /// Names, pictures and prices of the given apps, in the same order.
     async fn items(&self, ids: &[u32]) -> Result<Vec<StoreItem>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         let mut items: Vec<_> = self
             .listings(ids)
             .await?

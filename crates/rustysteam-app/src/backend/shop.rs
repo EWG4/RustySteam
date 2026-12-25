@@ -42,6 +42,13 @@ pub fn page(store: StoreClient, app_id: u32, ui: UiSender) {
     });
 }
 
+pub fn extras(store: StoreClient, app_id: u32, dlc: Vec<u32>, ui: UiSender) {
+    tokio::spawn(async move {
+        let extras = Box::new(store.extras(app_id, &dlc).await);
+        ui.send(Event::Extras { app_id, extras }).await;
+    });
+}
+
 pub fn categories(store: StoreClient, ui: UiSender) {
     tokio::spawn(async move {
         match store.tags().await {

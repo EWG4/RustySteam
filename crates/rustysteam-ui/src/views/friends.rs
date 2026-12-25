@@ -1,8 +1,8 @@
 use super::format_age;
 use super::groups::GroupsView;
 use crate::images::Images;
-use crate::state::State;
-use crate::theme::{self, ACCENT_FILL, GOOD, IN_GAME, MUTED, RAISED, SURFACE, TEXT, WARNING};
+use crate::state::{Dialog, State};
+use crate::theme::{self, GOOD, IN_GAME, MUTED, RAISED, SURFACE, TEXT, WARNING};
 use crate::widgets::{self, Icon};
 use eframe::egui::{
     self, Align, Color32, Key, Layout, Margin, Pos2, Rect, ScrollArea, Sense, Stroke, Ui, Vec2,
@@ -41,6 +41,10 @@ pub struct FriendsView {
 
 impl FriendsView {
     pub fn show(&mut self, ui: &mut Ui, state: &mut State, images: &mut Images) {
+        if state.open_chat.is_some() {
+            // Somebody was chosen elsewhere.
+            self.in_groups = false;
+        }
         ui.horizontal(|ui| {
             ui.heading("Friends");
             if state.is_signed_in() {
@@ -55,6 +59,19 @@ impl FriendsView {
                 let online = state.friends.iter().filter(|f| f.state.is_online()).count();
                 ui.label(theme::muted(format!("{online} online")));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let add = widgets::icon_button(
+                        ui,
+                        Icon::Friends,
+                        "Add a friend",
+                        theme::accent_fill(),
+                        34.0,
+                    );
+                    if add.clicked() {
+                        state.dialog = Some(Dialog::AddFriend {
+                            text: String::new(),
+                            asked: None,
+                        });
+                    }
                     persona_choice(ui, state);
                     ui.label(theme::muted("Show me as"));
                 });
@@ -120,6 +137,7 @@ impl FriendsView {
             return;
         }
         let mut opened = None;
+        let mut asked = None;
         ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
             for group in Group::ALL {
                 let members: Vec<_> = shown
@@ -139,9 +157,14 @@ impl FriendsView {
                             let chat = state.conversations.get(&friend.steam_id);
                             let unread = chat.map_or(0, |chat| chat.unread);
                             let selected = state.open_chat == Some(friend.steam_id);
-                            if friend_row(ui, images, friend, selected, unread) {
+                            let row = friend_row(ui, images, friend, selected, unread);
+                            if row.clicked() {
                                 opened = Some(friend.steam_id);
                             }
+                            row.context_menu(|ui| {
+                                ui.set_min_width(170.0);
+                                asked = asked.take().or_else(|| friend_menu(ui, friend));
+                            });
                         }
                     });
             }
@@ -149,10 +172,23 @@ impl FriendsView {
         if opened.is_some() {
             state.open_chat = opened;
         }
+        match asked {
+            Some(Asked::Chat(id)) => state.open_chat = Some(id),
+            Some(Asked::Dialog(dialog)) => state.dialog = Some(dialog),
+            Some(Asked::Accept(person)) => {
+                state.send(Command::Friends(FriendsCommand::Accept { person }));
+            }
+            None => {}
+        }
     }
 
     fn chat(&mut self, ui: &mut Ui, state: &mut State, images: &mut Images, friend: u64) {
-        let entry = state.friends.iter().find(|entry| entry.steam_id == friend);
+        let entry = state
+            .friends
+            .iter()
+            .find(|entry| entry.steam_id == friend)
+            .cloned();
+        let entry = entry.as_ref();
         let name = entry.map_or_else(|| friend.to_string(), Friend::display_name);
         ui.horizontal(|ui| {
             if let Some(entry) = entry {
@@ -167,6 +203,23 @@ impl FriendsView {
             } else {
                 ui.label(theme::title(&name, 17.0));
             }
+            let relationship = entry.map(|entry| entry.relationship);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Profile").clicked() {
+                    state.dialog = Some(Dialog::Person(friend));
+                }
+                if relationship == Some(Relationship::RequestReceived) {
+                    if ui.button("Decline").clicked() {
+                        let person = friend;
+                        state.send(Command::Friends(FriendsCommand::Remove { person }));
+                    }
+                    let accept = egui::Button::new("Accept").fill(theme::accent_fill());
+                    if ui.add(accept).clicked() {
+                        let person = friend;
+                        state.send(Command::Friends(FriendsCommand::Accept { person }));
+                    }
+                }
+            });
         });
         ui.separator();
 
@@ -200,7 +253,7 @@ impl FriendsView {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let ready = online && !draft.trim().is_empty();
                     let send = egui::Button::new(theme::title("Send", 14.5))
-                        .fill(ACCENT_FILL)
+                        .fill(theme::accent_fill())
                         .min_size(vec2(80.0, 40.0));
                     let clicked = ui.add_enabled(ready, send).clicked();
                     let hint = if online {
@@ -214,6 +267,14 @@ impl FriendsView {
                         .margin(Margin::symmetric(14, 10))
                         .desired_width(f32::INFINITY);
                     let input = ui.add(input);
+                    let told = state.told_typing.get(&friend).copied();
+                    if input.changed()
+                        && ready
+                        && told.is_none_or(|told| now - told > TYPING_SECONDS / 2.0)
+                    {
+                        state.told_typing.insert(friend, now);
+                        state.send(Command::Friends(FriendsCommand::Typing { friend }));
+                    }
                     let entered =
                         input.lost_focus() && ui.input(|input| input.key_pressed(Key::Enter));
                     if ready && (clicked || entered) {
@@ -238,6 +299,37 @@ impl FriendsView {
                 }
             });
     }
+}
+
+/// What was chosen in the menu of a friend.
+enum Asked {
+    Chat(u64),
+    Accept(u64),
+    Dialog(Dialog),
+}
+
+fn friend_menu(ui: &mut Ui, friend: &Friend) -> Option<Asked> {
+    let id = friend.steam_id;
+    let mut asked = None;
+    let mut entry = |label: &str, choice: Asked| {
+        if ui.button(label).clicked() {
+            asked = Some(choice);
+            ui.close();
+        }
+    };
+    match friend.relationship {
+        Relationship::Friend => entry("Chat", Asked::Chat(id)),
+        Relationship::RequestReceived => entry("Accept request", Asked::Accept(id)),
+        Relationship::RequestSent => {}
+    }
+    entry("Profile", Asked::Dialog(Dialog::Person(id)));
+    let label = match friend.relationship {
+        Relationship::Friend => "Remove friend…",
+        Relationship::RequestReceived => "Decline request…",
+        Relationship::RequestSent => "Withdraw request…",
+    };
+    entry(label, Asked::Dialog(Dialog::RemoveFriend(id)));
+    asked
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,7 +386,7 @@ fn bubble(ui: &mut Ui, message: &ChatMessage) {
 
     let (row, _) = ui.allocate_exact_size(vec2(available, size.y), Sense::hover());
     let (left, fill) = if message.outgoing {
-        (row.right() - size.x, ACCENT_FILL)
+        (row.right() - size.x, theme::accent_fill())
     } else {
         (row.left(), RAISED)
     };
@@ -315,15 +407,15 @@ fn friend_row(
     friend: &Friend,
     selected: bool,
     unread: usize,
-) -> bool {
+) -> egui::Response {
     let size = vec2(ui.available_width(), 54.0);
     let (rect, response) = ui.allocate_exact_size(size, Sense::click());
     let name = friend.display_name();
     let response = widgets::clickable(response, &name);
-    let fill = match (selected, response.hovered() || response.has_focus()) {
-        (true, _) => RAISED,
-        (false, true) => SURFACE,
-        (false, false) => theme::BACKGROUND,
+    let fill = if selected {
+        RAISED
+    } else {
+        theme::BACKGROUND.lerp_to_gamma(SURFACE, widgets::glow(ui, &response))
     };
     ui.painter().rect_filled(rect, 8.0, fill);
     let center = pos2(rect.left() + 28.0, rect.center().y);
@@ -339,9 +431,14 @@ fn friend_row(
     widgets::text_line(ui, at, width, &status, theme::body(12.5), color);
     if unread > 0 {
         let at = pos2(rect.right() - 34.0, rect.center().y - 10.0);
-        widgets::badge(ui.painter(), at, &unread.min(99).to_string(), ACCENT_FILL);
+        widgets::badge(
+            ui.painter(),
+            at,
+            &unread.min(99).to_string(),
+            theme::accent_fill(),
+        );
     }
-    response.clicked()
+    response
 }
 
 /// A round picture with a dot for the status. `behind` is the colour it is painted on.

@@ -12,4 +12,7 @@ pub mod model;
 pub use artwork::{Artwork, ArtworkCache, ArtworkKind, Picture};
 pub use client::StoreClient;
 pub use error::{Result, StoreError};
-pub use model::{AppPage, Listing, NewsItem, Price, Shelf, StoreItem, Storefront, Tag};
+pub use model::{
+    AppPage, Extras, Listing, NewsItem, Price, Requirements, Review, Score, Shelf, StoreItem,
+    Storefront, Tag,
+};

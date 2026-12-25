@@ -17,7 +17,7 @@ use crate::settings::{self, Settings};
 use crate::storage::{Inspector, Storage};
 use anyhow::{Context as _, Result};
 use downloads::{ContentContext, DownloadRequest, Downloads};
-use play::{PlayRequest, Sessions};
+use play::{PlayRequest, Program, Sessions};
 use rustysteam_auth::flow::Login;
 use rustysteam_auth::store::default_store;
 use rustysteam_auth::tokens;
@@ -35,14 +35,17 @@ use rustysteam_library::account::{self, AccountInfo, Achievement, Playtime, Prog
 use rustysteam_library::components::{self, Installer};
 use rustysteam_library::launch::{self, Compatibility, LaunchOption};
 use rustysteam_library::managed::{RemovalPlan, Removed};
-use rustysteam_library::{AppMetadata, Libraries, Library, MetadataCache, find_steam_root};
+use rustysteam_library::{
+    AppMetadata, Libraries, Library, MetadataCache, desktop, find_steam_root, steam_client,
+};
 use rustysteam_proto::CmSession;
 use rustysteam_proto::session::License;
 use rustysteam_store::{
-    AppPage, Artwork, Listing, NewsItem, Picture, StoreClient, StoreItem, Storefront, Tag,
+    AppPage, Artwork, Extras, Listing, NewsItem, Picture, StoreClient, StoreItem, Storefront, Tag,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime};
 use tokio::runtime::Runtime;
@@ -50,7 +53,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::spawn_blocking;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
-use tracing::{debug, error, info, warn};
+use tracing::{debug, error, info, trace, warn};
 
 const KEYRING_SERVICE: &str = "rustysteam";
 const LICENSE_SETTLE: Duration = Duration::from_secs(2);
@@ -90,6 +93,21 @@ pub enum Command {
         arguments: String,
         uses_vac: bool,
     },
+    /// Starts a program that the user has added to the library.
+    PlayOwn {
+        id: u32,
+        program: PathBuf,
+        arguments: String,
+    },
+    /// Puts a shortcut on the desktop that starts a game through this program.
+    CreateShortcut {
+        app_id: u32,
+        name: String,
+        /// Where to take the icon from.
+        icon: Option<PathBuf>,
+    },
+    /// Whether to start together with the computer.
+    SetAutostart(bool),
     /// Ends a game that was started by RustySteam.
     StopGame(u32),
     /// Opens the official client.
@@ -134,6 +152,8 @@ pub enum Command {
     SetLibraryFolders(Vec<PathBuf>),
     /// Whether to list games of the official client as well.
     DetectSteam(bool),
+    /// Whether to restart the official client so that it finds new games.
+    RestartSteam(bool),
     /// Deletes cached pictures.
     ClearCache,
     PauseDownload {
@@ -153,6 +173,11 @@ pub enum Command {
     LoadStorefront,
     SearchStore(String),
     LoadStorePage(u32),
+    /// Reviews, players, DLC and similar apps.
+    LoadExtras {
+        app_id: u32,
+        dlc: Vec<u32>,
+    },
     LoadCategories,
     /// Best-selling apps, optionally with a tag or only discounted ones.
     Browse(Browse),
@@ -219,6 +244,11 @@ pub enum Event {
     },
     /// Games started by RustySteam that are running.
     Running(BTreeSet<u32>),
+    /// A game that was started here has ended.
+    Played {
+        app_id: u32,
+        seconds: u64,
+    },
     /// The order of the downloads.
     Queue(Vec<u32>),
     Owned(Vec<AppMetadata>),
@@ -232,6 +262,10 @@ pub enum Event {
     StorePage {
         app_id: u32,
         result: Result<Box<AppPage>, String>,
+    },
+    Extras {
+        app_id: u32,
+        extras: Box<Extras>,
     },
     Categories(Vec<Tag>),
     BrowseResults {
@@ -350,6 +384,9 @@ impl Backend {
             ),
             inspector: Arc::default(),
             detect_steam: settings.detect_steam,
+            restart_steam: settings.restart_steam,
+            registering: Arc::default(),
+            told: Arc::default(),
             remembered: true,
             installs,
             content: Arc::new(content),
@@ -448,6 +485,11 @@ struct Actor {
     sessions: Sessions,
     inspector: Arc<Mutex<Inspector>>,
     detect_steam: bool,
+    restart_steam: bool,
+    /// Held while the official client is told about games.
+    registering: Arc<tokio::sync::Mutex<()>>,
+    /// Whether the user knows that the official client could not be restarted.
+    told: Arc<AtomicBool>,
     /// Whether the current login may be stored.
     remembered: bool,
     downloads: Downloads,
@@ -474,7 +516,10 @@ impl Actor {
         loop {
             tokio::select! {
                 _ = cancel.cancelled() => break,
-                _ = rescan.tick(), if resume => self.scan_library(),
+                _ = rescan.tick(), if resume => {
+                    self.scan_library();
+                    self.register_with_steam();
+                }
                 Some(message) = internal.recv() => self.handle_internal(message).await,
                 command = commands.recv() => match command {
                     Some(command) => self.handle(command).await,
@@ -535,11 +580,38 @@ impl Actor {
                 uses_vac,
             } => self.sessions.start(PlayRequest {
                 app_id,
-                folder,
-                option,
+                program: Program::Game {
+                    folder,
+                    option,
+                    uses_vac,
+                },
                 arguments,
-                uses_vac,
             }),
+            Command::PlayOwn {
+                id,
+                program,
+                arguments,
+            } => self.sessions.start(PlayRequest {
+                app_id: id,
+                program: Program::Own(program),
+                arguments,
+            }),
+            Command::CreateShortcut { app_id, name, icon } => {
+                self.with_own_path("The shortcut is on your desktop", move |path| {
+                    let arguments = format!("--play {app_id}");
+                    desktop::create_shortcut(&name, path, &arguments, icon.as_deref())
+                });
+            }
+            Command::SetAutostart(on) => {
+                let done = if on {
+                    "RustySteam will start with your computer"
+                } else {
+                    "RustySteam no longer starts with your computer"
+                };
+                self.with_own_path(done, move |path| {
+                    desktop::set_autostart(path, "--hidden", on)
+                });
+            }
             Command::StopGame(app_id) => self.sessions.stop(app_id),
             Command::PlayInSteam(app_id) => {
                 self.in_background(move || launch::start_in_steam(app_id));
@@ -557,6 +629,10 @@ impl Actor {
             Command::DetectSteam(detect) => {
                 self.detect_steam = detect;
                 self.scan_library();
+            }
+            Command::RestartSteam(restart) => {
+                self.restart_steam = restart;
+                self.told.store(false, Ordering::Relaxed);
             }
             Command::ClearCache => self.clear_cache(),
             Command::Download {
@@ -597,6 +673,9 @@ impl Actor {
             Command::SearchStore(term) => shop::search(self.store.clone(), term, self.ui.clone()),
             Command::LoadStorePage(app_id) => {
                 shop::page(self.store.clone(), app_id, self.ui.clone());
+            }
+            Command::LoadExtras { app_id, dlc } => {
+                shop::extras(self.store.clone(), app_id, dlc, self.ui.clone());
             }
             Command::OpenWeb(page) => {
                 let steam_id = self.session.as_ref().map(StoredSession::steam_id);
@@ -725,7 +804,10 @@ impl Actor {
                 }
             }
             Internal::ConnectionEnded(..) => {}
-            Internal::LibraryChanged => self.scan_library(),
+            Internal::LibraryChanged => {
+                self.scan_library();
+                self.register_with_steam();
+            }
         }
     }
 
@@ -895,6 +977,26 @@ impl Actor {
         });
     }
 
+    /// Does something with the path of this program, and says so when it has worked.
+    fn with_own_path(
+        &self,
+        done: &'static str,
+        work: impl FnOnce(&std::path::Path) -> rustysteam_library::Result<()> + Send + 'static,
+    ) {
+        let ui = self.ui.clone();
+        tokio::spawn(async move {
+            let work = move || {
+                let path = std::env::current_exe().map_err(|error| error.to_string())?;
+                work(&path).map_err(|error| error.to_string())
+            };
+            match spawn_blocking(work).await {
+                Ok(Ok(())) => ui.notice(done).await,
+                Ok(Err(error)) => ui.notice(error).await,
+                Err(error) => error!(%error, "background work failed"),
+            }
+        });
+    }
+
     fn plan_removal(&self, app_id: u32) {
         let ui = self.ui.clone();
         let installs = Arc::clone(&self.installs);
@@ -992,8 +1094,11 @@ impl Actor {
         let Some(session) = session else { return };
         let ui = self.ui.clone();
         tokio::spawn(async move {
-            match account::top_achievements(&session, app_id).await {
+            match account::achievements(&session, app_id).await {
                 Ok(achievements) => {
+                    let unlocked = achievements.iter().filter(|entry| entry.unlocked.is_some());
+                    let (unlocked, total) = (unlocked.count(), achievements.len());
+                    debug!(app_id, unlocked, total, "achievements loaded");
                     ui.send(Event::Achievements {
                         app_id,
                         achievements,
@@ -1029,6 +1134,76 @@ impl Actor {
         }
     }
 
+    /// Tells the official client about games that were installed or removed in its library. It
+    /// only looks for them when it starts, so it is restarted, but never while something is
+    /// being downloaded or played. Until then the change is remembered in the library.
+    fn register_with_steam(&self) {
+        if !self.downloads.are_idle() || self.sessions.are_running() {
+            return;
+        }
+        let Ok(guard) = Arc::clone(&self.registering).try_lock_owned() else {
+            return;
+        };
+        let owner = self.session.as_ref().map(StoredSession::steam_id);
+        let (ui, installs) = (self.ui.clone(), Arc::clone(&self.installs));
+        let (restart, told) = (self.restart_steam, Arc::clone(&self.told));
+        tokio::spawn(async move {
+            let _guard = guard;
+            let pending = Arc::clone(&installs);
+            let plan = move || {
+                lock(&pending)
+                    .need_registration()
+                    .then(|| registration_plan(restart))
+            };
+            let Ok(Some(plan)) = spawn_blocking(plan).await else {
+                return;
+            };
+            let root = match plan {
+                Registration::Now => None,
+                Registration::Restart(root) => Some(root),
+                Registration::Later => return,
+                Registration::ByUser => {
+                    if !told.swap(true, Ordering::Relaxed) {
+                        ui.notice("Close Steam and start it again to see the change there")
+                            .await;
+                    }
+                    return;
+                }
+            };
+            if told.load(Ordering::Relaxed) && root.is_some() {
+                return;
+            }
+            let restarts = root.is_some();
+            if restarts {
+                ui.notice("Restarting Steam, so that it sees the change")
+                    .await;
+            }
+            let register = move || {
+                if let Some(root) = &root {
+                    steam_client::shut_down(root)?;
+                }
+                let registered = lock(&installs).register(owner);
+                // Also after an error: Steam was running before.
+                let started = root.as_deref().map_or(Ok(()), steam_client::start);
+                registered.and(started)
+            };
+            match spawn_blocking(register).await {
+                Ok(Ok(())) => {
+                    info!(restarts, "told Steam about changed games");
+                    told.store(false, Ordering::Relaxed);
+                }
+                Ok(Err(error)) => {
+                    warn!(%error, "could not tell Steam about changed games");
+                    if !told.swap(true, Ordering::Relaxed) {
+                        ui.notice(format!("Steam does not know about the change yet: {error}"))
+                            .await;
+                    }
+                }
+                Err(error) => error!(%error, "telling Steam failed"),
+            }
+        });
+    }
+
     /// Reports what is installed if it differs from the last scan.
     fn scan_library(&self) {
         let ui = self.ui.clone();
@@ -1043,7 +1218,9 @@ impl Actor {
                 } else {
                     Ok(Library::default())
                 };
-                (library, Storage::read(&lock(&installs)))
+                let mut installs = lock(&installs);
+                installs.refresh();
+                (library, Storage::read(&installs))
             };
             let (library, storage) = match spawn_blocking(scan).await {
                 Ok((Ok(library), storage)) => (library, storage),
@@ -1081,6 +1258,33 @@ impl Actor {
                 }
             }
         });
+    }
+}
+
+/// How the official client learns about games.
+enum Registration {
+    /// It is closed and will read the files when it starts.
+    Now,
+    Restart(PathBuf),
+    /// A game is running.
+    Later,
+    /// It may not or cannot be restarted.
+    ByUser,
+}
+
+fn registration_plan(restart: bool) -> Registration {
+    match (steam_client::is_running(), find_steam_root()) {
+        (Some(false), _) => Registration::Now,
+        (Some(true), Ok(root)) if restart && steam_client::stays_signed_in(&root) => {
+            if steam_client::is_playing() {
+                Registration::Later
+            } else {
+                Registration::Restart(root)
+            }
+        }
+        (Some(true), _) => Registration::ByUser,
+        // Files that Steam does not know yet are left alone while it runs.
+        (None, _) => Registration::Now,
     }
 }
 
@@ -1189,7 +1393,13 @@ async fn load_details(session: &CmSession, store: &StoreClient, ui: &UiSender) {
     info!(count = apps.len(), "playtimes loaded");
     ui.send(Event::Playtimes(playtimes)).await;
     match account::achievement_progress(session, &apps).await {
-        Ok(progress) => ui.send(Event::Progress(progress)).await,
+        Ok(progress) => {
+            for (app_id, found) in &progress {
+                let (unlocked, total) = (found.unlocked, found.total);
+                trace!(app_id, unlocked, total, "achievement progress");
+            }
+            ui.send(Event::Progress(progress)).await;
+        }
         Err(error) => warn!(%error, "could not load achievement progress"),
     }
 }

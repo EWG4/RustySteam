@@ -9,6 +9,7 @@ mod app;
 mod demo;
 mod images;
 mod instance;
+mod pick;
 mod state;
 mod theme;
 mod tray;
@@ -33,6 +34,8 @@ Options:
                     market, points, hubs, screenshots, cloud or family. Together with --app:
                     workshop, guides, discussions, screenshots or artwork
   --app <id>        Open the page of a game
+  --play <id>       Start a game
+  --hidden          Start without showing the window
   --page <name>     Open one of Steam's pages in the window: profile, badges, inventory,
                     trades, market, points, notifications, chat, family, cloud or community
   --demo            Show sample data without signing in
@@ -48,6 +51,8 @@ pub struct Place {
     pub tab: Option<Tab>,
     pub section: Option<String>,
     pub app: Option<u32>,
+    /// A game to start.
+    pub play: Option<u32>,
     pub page: Option<WebPage>,
 }
 
@@ -61,6 +66,7 @@ pub fn read_place(lines: &str) -> Option<Place> {
 struct Arguments {
     log_json: bool,
     demo: bool,
+    hidden: bool,
     place: Place,
 }
 
@@ -75,6 +81,11 @@ impl Arguments {
                     let id = arguments.next().context("--app needs a value")?;
                     parsed.place.app = Some(id.parse().context("the app ID must be a number")?);
                 }
+                "--play" => {
+                    let id = arguments.next().context("--play needs a value")?;
+                    parsed.place.play = Some(id.parse().context("the app ID must be a number")?);
+                }
+                "--hidden" => parsed.hidden = true,
                 "--demo" => parsed.demo = true,
                 "--log-json" => parsed.log_json = true,
                 "--tab" => {
@@ -123,6 +134,8 @@ fn main() -> Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("RustySteam")
+            // There must be a tray icon to bring it back.
+            .with_visible(!(arguments.hidden && cfg!(any(windows, target_os = "macos"))))
             .with_icon(icon)
             .with_inner_size([1280.0, 820.0])
             .with_min_inner_size([940.0, 600.0]),
@@ -161,6 +174,8 @@ mod tests {
             (parsed.place.tab, parsed.place.app),
             (Some(Tab::Downloads), Some(620))
         );
+        assert_eq!(read_place("--play\n7").unwrap().play, Some(7));
+        assert!(parse(&["--hidden"])?.unwrap().hidden);
         let place = read_place(
             "--section
 market

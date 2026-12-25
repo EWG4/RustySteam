@@ -1,5 +1,6 @@
 //! Everything the views display, and how events change it.
 
+use crate::pick::{Picking, Purpose};
 use crate::views::community::HubSection;
 use crate::web::{WebPanel, WebRequest};
 use anyhow::Result;
@@ -7,7 +8,7 @@ use rustysteam_app::backend::{
     Action, Answer, Browse, Command, DownloadStatus, DownloadUpdate, Event, Query, WebPage,
 };
 use rustysteam_app::logging::LogBuffer;
-use rustysteam_app::settings::{Collection, HistoryEntry, Settings};
+use rustysteam_app::settings::{Collection, FIRST_OWN_ID, HistoryEntry, OwnGame, Settings};
 use rustysteam_app::storage::Storage;
 use rustysteam_auth::{AuthEvent, GuardPrompt};
 use rustysteam_friends::{ConnectionState, Conversation, Friend, FriendsEvent};
@@ -15,7 +16,8 @@ use rustysteam_library::account::{AccountInfo, Achievement, Playtime, Progress};
 use rustysteam_library::components::Installer;
 use rustysteam_library::managed::{GameState, RemovalPlan};
 use rustysteam_library::{AppMetadata, Compatibility, LaunchOption, Library};
-use rustysteam_store::{AppPage, Listing, NewsItem, StoreItem, Storefront, Tag};
+use rustysteam_store::{AppPage, Extras, Listing, NewsItem, StoreItem, Storefront, Tag};
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -30,7 +32,7 @@ const MAX_NEWS: usize = 200;
 /// Answers about the community that are kept.
 const MAX_ANSWERS: usize = 80;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum Tab {
     #[default]
     Library,
@@ -144,6 +146,17 @@ pub enum Dialog {
         app_id: u32,
         name: String,
     },
+    /// A program from outside Steam, to be added or changed.
+    OwnGame(OwnGame),
+    AddFriend {
+        text: String,
+        /// What was looked up last.
+        asked: Option<String>,
+    },
+    /// Somebody's profile.
+    Person(u64),
+    RemoveFriend(u64),
+    Shortcuts,
 }
 
 /// A game that can be played.
@@ -201,6 +214,19 @@ pub struct State {
     pub browse: Option<(Browse, Remote<Vec<StoreItem>>)>,
     pub wishlist: Option<Remote<Vec<StoreItem>>>,
     pub store_pages: HashMap<u32, Remote<Box<AppPage>>>,
+    /// Reviews and related apps, `None` while they are loading.
+    pub extras: HashMap<u32, Option<Box<Extras>>>,
+    /// A game to start as soon as it is known where it is.
+    pub pending_play: Option<u32>,
+    /// Builds that were already installed automatically, or tried.
+    updated: HashSet<(u32, Option<u32>)>,
+    /// Something happened that is worth a look at the window.
+    pub attention: bool,
+    /// Returns to where the user was before.
+    pub go_back: bool,
+    pub picking: Option<Picking>,
+    /// When the other side was last told that a message is being written.
+    pub told_typing: HashMap<u64, f64>,
     /// The app whose page is open.
     pub open_app: Option<u32>,
     pub go_to: Option<Tab>,
@@ -255,6 +281,13 @@ impl State {
             browse: None,
             wishlist: None,
             store_pages: HashMap::new(),
+            extras: HashMap::new(),
+            pending_play: None,
+            updated: HashSet::new(),
+            attention: false,
+            go_back: false,
+            picking: None,
+            told_typing: HashMap::new(),
             open_app: None,
             go_to: None,
             web: None,
@@ -389,6 +422,9 @@ impl State {
     }
 
     pub fn name_of(&self, app_id: u32) -> String {
+        if let Some(own) = self.settings.own_game(app_id) {
+            return own.name.clone();
+        }
         let owned = self.owned_app(app_id).map(|app| app.name.clone());
         owned
             .or_else(|| Some(self.storage.games.get(&app_id)?.game.name.clone()))
@@ -403,6 +439,14 @@ impl State {
 
     /// Where a game is installed. RustySteam's own copy comes first.
     pub fn installed(&self, app_id: u32) -> Option<Installed> {
+        if let Some(own) = self.settings.own_game(app_id) {
+            let folder = own.program.parent().unwrap_or(&own.program);
+            return Some(Installed {
+                path: folder.to_owned(),
+                size: 0,
+                managed: false,
+            });
+        }
         if let Some(local) = self.storage.installed(app_id) {
             return Some(Installed {
                 path: local.path.clone(),
@@ -475,6 +519,15 @@ impl State {
 
     /// Starts a game, or explains why that is not possible.
     pub fn play(&mut self, app_id: u32) {
+        if let Some(own) = self.settings.own_game(app_id) {
+            let (program, arguments) = (own.program.clone(), own.arguments.clone());
+            self.send(Command::PlayOwn {
+                id: app_id,
+                program,
+                arguments,
+            });
+            return;
+        }
         let Some(installed) = self.installed(app_id) else {
             return;
         };
@@ -528,13 +581,45 @@ impl State {
         self.dialog = Some(Dialog::Install { app_id, library });
     }
 
-    /// Installs, continues, updates or repairs a game.
+    /// Installs, continues, updates or repairs a game, and shows that.
     pub fn download(&mut self, app_id: u32, library: Option<PathBuf>) {
+        if self.enqueue(app_id, library) {
+            self.go_to = Some(Tab::Downloads);
+        }
+    }
+
+    /// Games with a newer version that is not being installed yet.
+    pub fn outdated(&self) -> Vec<u32> {
+        let games = self.storage.games.keys().copied();
+        games
+            .filter(|id| {
+                self.has_update(*id)
+                    && self.active_download(*id).is_none()
+                    && !self.running.contains(id)
+            })
+            .collect()
+    }
+
+    /// Installs new versions if the user wants that. Each one is only tried once.
+    fn update_games(&mut self) {
+        if !self.settings.auto_update {
+            return;
+        }
+        for app_id in self.outdated() {
+            let build = self.owned_app(app_id).and_then(|app| app.build_id);
+            if self.updated.insert((app_id, build)) {
+                self.enqueue(app_id, None);
+            }
+        }
+    }
+
+    /// Returns whether there is a library to download into.
+    pub fn enqueue(&mut self, app_id: u32, library: Option<PathBuf>) -> bool {
         let preferred = library.or_else(|| self.settings.default_library.clone());
         let library = self.storage.library_for(app_id, preferred.as_deref());
         let Some(library) = library.map(|library| library.root.clone()) else {
             self.notice("There is no library folder. Add one in the settings.");
-            return;
+            return false;
         };
         self.send(Command::Download {
             app_id,
@@ -550,7 +635,132 @@ impl State {
                 .unwrap_or_default(),
             with_components: self.settings.with_components,
         });
-        self.go_to = Some(Tab::Downloads);
+        true
+    }
+
+    /// Shows a dialog to choose a program or folder.
+    pub fn pick(&mut self, context: &eframe::egui::Context, purpose: Purpose) {
+        if self.picking.is_none() {
+            let context = context.clone();
+            self.picking = Some(Picking::start(purpose, move || context.request_repaint()));
+        }
+    }
+
+    /// Takes over what was chosen in a dialog.
+    pub fn take_picked(&mut self) {
+        let Some((purpose, path)) = self.picking.as_ref().and_then(Picking::poll) else {
+            return;
+        };
+        self.picking = None;
+        match (purpose, path) {
+            (_, None) => {}
+            (Purpose::Program, Some(path)) => self.offer_program(path),
+            (Purpose::Library, Some(path)) => self.add_library(path),
+        }
+    }
+
+    /// Opens the dialog for a program, or fills in the one that is open.
+    pub fn offer_program(&mut self, program: PathBuf) {
+        let name = program.file_stem().map(|name| name.to_string_lossy());
+        let name = name.unwrap_or_default().into_owned();
+        if let Some(Dialog::OwnGame(own)) = &mut self.dialog {
+            if own.name.trim().is_empty() {
+                own.name = name;
+            }
+            own.program = program;
+        } else {
+            self.dialog = Some(Dialog::OwnGame(OwnGame {
+                name,
+                program,
+                ..OwnGame::default()
+            }));
+        }
+    }
+
+    pub fn add_library(&mut self, folder: PathBuf) {
+        let folders = &mut self.settings.library_folders;
+        if !folders.contains(&folder) {
+            folders.push(folder);
+            let folders = folders.clone();
+            self.settings_changed = true;
+            self.send(Command::SetLibraryFolders(folders));
+        }
+    }
+
+    /// Adds a game to the favorites or removes it.
+    pub fn toggle_favorite(&mut self, app_id: u32) {
+        toggle(&mut self.settings.favorites, app_id);
+        self.library_changed();
+    }
+
+    /// Hides a game in the library or shows it again.
+    pub fn toggle_hidden(&mut self, app_id: u32) {
+        toggle(&mut self.settings.hidden, app_id);
+        self.library_changed();
+    }
+
+    fn library_changed(&mut self) {
+        self.settings_changed = true;
+        self.library_revision += 1;
+    }
+
+    /// Adds a program to the library, or changes the one with the same number.
+    pub fn save_own_game(&mut self, game: OwnGame) {
+        let games = &mut self.settings.own_games;
+        match games.iter_mut().find(|known| known.id == game.id) {
+            Some(known) => *known = game,
+            None => {
+                let id = self.settings.add_own_game(game.name, game.program);
+                if let Some(added) = self.settings.own_games.last_mut() {
+                    added.arguments = game.arguments;
+                }
+                self.show_app(id);
+                self.go_to = None;
+            }
+        }
+        self.library_changed();
+    }
+
+    /// Takes a program off the list. Its files stay where they are.
+    pub fn forget_own_game(&mut self, id: u32) {
+        self.settings.own_games.retain(|game| game.id != id);
+        self.settings.favorites.remove(&id);
+        self.settings.hidden.remove(&id);
+        self.settings.notes.remove(&id);
+        if self.open_app == Some(id) {
+            self.open_app = None;
+        }
+        self.library_changed();
+    }
+
+    /// Whether an app is on the wishlist. `None` while that is not known.
+    pub fn is_wished(&self, app_id: u32) -> Option<bool> {
+        match &self.wishlist {
+            Some(Remote::Ready(items)) => Some(items.iter().any(|item| item.id == app_id)),
+            _ => None,
+        }
+    }
+
+    /// Opens a chat. The page of the friends takes it over.
+    pub fn chat_with(&mut self, friend: u64) {
+        self.open_chat = Some(friend);
+        self.go_to = Some(Tab::Friends);
+    }
+
+    pub fn load_wishlist(&mut self) {
+        self.wishlist = Some(Remote::Loading);
+        self.send(Command::LoadWishlist);
+    }
+
+    pub fn wish(&mut self, item: StoreItem, on: bool) {
+        let app_id = item.id;
+        if let Some(Remote::Ready(items)) = &mut self.wishlist {
+            items.retain(|known| known.id != app_id);
+            if on {
+                items.insert(0, item);
+            }
+        }
+        self.act(Action::Wish { app_id, on });
     }
 
     pub fn load_storefront(&mut self) {
@@ -580,6 +790,12 @@ impl State {
     /// Opens the page of an app and fetches what the store knows about it.
     pub fn show_app(&mut self, app_id: u32) {
         self.open_app = Some(app_id);
+        if app_id >= FIRST_OWN_ID {
+            return;
+        }
+        if self.is_signed_in() && self.wishlist.is_none() && self.owned_app(app_id).is_none() {
+            self.load_wishlist();
+        }
         if !matches!(
             self.store_pages.get(&app_id),
             Some(Remote::Loading | Remote::Ready(_))
@@ -590,6 +806,25 @@ impl State {
         self.request_news(vec![app_id]);
         if self.progress.contains_key(&app_id) && !self.achievements.contains_key(&app_id) {
             self.send(Command::LoadAchievements(app_id));
+        }
+    }
+
+    /// Fetches reviews and related apps unless that has happened.
+    pub fn load_extras(&mut self, app_id: u32, dlc: &[u32]) {
+        if let Entry::Vacant(place) = self.extras.entry(app_id) {
+            place.insert(None);
+            let dlc = dlc.to_vec();
+            self.send(Command::LoadExtras { app_id, dlc });
+        }
+    }
+
+    /// Starts the game that was asked for on the command line once it is known.
+    pub fn play_pending(&mut self) {
+        if let Some(app_id) = self.pending_play
+            && self.installed(app_id).is_some()
+        {
+            self.pending_play = None;
+            self.play(app_id);
         }
     }
 
@@ -639,10 +874,13 @@ impl State {
                 }
                 self.library = library;
                 self.library_revision += 1;
+                self.play_pending();
             }
             Event::Storage(storage) => {
                 self.storage = storage;
                 self.library_revision += 1;
+                self.play_pending();
+                self.update_games();
             }
             Event::Compatibility(found) => {
                 self.compatibility = found;
@@ -652,6 +890,17 @@ impl State {
                 self.dialog = Some(Dialog::NeedsSteam { app_id });
             }
             Event::Running(running) => self.running = running,
+            Event::Played { app_id, seconds } => {
+                let games = &mut self.settings.own_games;
+                if let Some(own) = games.iter_mut().find(|game| game.id == app_id) {
+                    own.seconds_played += seconds;
+                    own.last_played = unix_time();
+                    self.library_changed();
+                }
+            }
+            Event::Extras { app_id, extras } => {
+                self.extras.insert(app_id, Some(extras));
+            }
             Event::Queue(order) => self.sort_downloads(&order),
             Event::RemovalPlan(plan) => {
                 self.dialog = Some(Dialog::Uninstall {
@@ -670,6 +919,7 @@ impl State {
             Event::Owned(owned) => {
                 self.owned = owned;
                 self.library_revision += 1;
+                self.update_games();
             }
             Event::Playtimes(playtimes) => {
                 let mut recent: Vec<_> = playtimes
@@ -708,6 +958,10 @@ impl State {
                 if self.account.country != account.country {
                     // Prices are in another currency now.
                     self.store_pages.clear();
+                    self.extras.clear();
+                    if let Some(app_id) = self.open_app {
+                        self.show_app(app_id);
+                    }
                     self.browse = None;
                     if self.storefront.is_some() {
                         self.load_storefront();
@@ -818,8 +1072,17 @@ impl State {
                 let incoming = !message.outgoing;
                 self.typing.remove(&friend);
                 let chat = self.conversations.entry(friend).or_default();
-                if chat.insert(message) && incoming && self.open_chat != Some(friend) {
-                    chat.unread += 1;
+                let text = message.text.clone();
+                if chat.insert(message) && incoming {
+                    self.attention = true;
+                    if self.open_chat != Some(friend) {
+                        chat.unread += 1;
+                        let known = self.friends.iter().find(|entry| entry.steam_id == friend);
+                        let name =
+                            known.map_or_else(|| "New message".to_owned(), Friend::display_name);
+                        let short: String = text.chars().take(120).collect();
+                        self.notice(format!("{name}: {short}"));
+                    }
                 }
             }
             FriendsEvent::History(messages) => {
@@ -841,6 +1104,7 @@ impl State {
                 self.unsent.insert(friend, text);
                 self.notice(format!("Message not sent: {reason}"));
             }
+            FriendsEvent::Answer(text) => self.notice(text),
         }
     }
 
@@ -853,14 +1117,13 @@ impl State {
         samples.push_back((update.progress.speed, update.progress.disk_speed));
         if matches!(update.status, DownloadStatus::Finished { .. }) {
             self.speeds.remove(&app_id);
+            self.attention = true;
+            self.notice(format!("{} is ready to play", update.name));
             self.settings.remember_download(HistoryEntry {
                 app_id,
                 name: update.name.clone(),
                 size: update.progress.bytes_total,
-                finished_at: SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_secs(),
+                finished_at: unix_time(),
             });
             self.settings_changed = true;
         }
@@ -880,6 +1143,19 @@ impl State {
             let place = order.iter().position(|app_id| *app_id == item.app_id);
             place.unwrap_or(usize::MAX)
         });
+    }
+}
+
+fn unix_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn toggle(apps: &mut BTreeSet<u32>, app_id: u32) {
+    if !apps.remove(&app_id) {
+        apps.insert(app_id);
     }
 }
 
@@ -943,6 +1219,8 @@ mod tests {
             launch: launch.into_iter().collect(),
             uses_vac: false,
             branch: None,
+            shared_depots: Default::default(),
+            without_dlc: Default::default(),
         };
         let mut storage = Storage::default();
         storage.libraries.push(LibraryInfo {
@@ -1013,6 +1291,65 @@ mod tests {
         assert!(matches!(state.dialog, Some(Dialog::LaunchOptions { .. })));
         state.settings.programs.insert(7, "own.exe".into());
         assert_eq!(state.launch_option(7).unwrap().executable, "own.exe");
+    }
+
+    #[test]
+    fn programs_from_outside_steam_can_be_played() {
+        let mut state = state();
+        state.offer_program("C:/games/chess.exe".into());
+        let Some(Dialog::OwnGame(own)) = state.dialog.take() else {
+            panic!("no dialog");
+        };
+        assert_eq!(own.name, "chess");
+        state.save_own_game(own);
+        let id = state.settings.own_games[0].id;
+        assert!(state.take_commands().is_empty(), "Steam is not asked");
+        state.play(id);
+        assert!(matches!(
+            state.take_commands()[..],
+            [Command::PlayOwn { .. }]
+        ));
+        let seconds = 90;
+        state.apply(
+            Event::Played {
+                app_id: id,
+                seconds,
+            },
+            0.0,
+        );
+        assert_eq!(state.settings.own_games[0].seconds_played, 90);
+        state.forget_own_game(id);
+        assert!(state.installed(id).is_none() && state.open_app.is_none());
+    }
+
+    #[test]
+    fn updates_are_only_installed_by_themselves_if_wanted() {
+        let mut state = with_game("game.exe");
+        assert_eq!(state.outdated(), [7]);
+        state.take_commands();
+        let again = Event::Storage(state.storage.clone());
+        state.apply(again, 0.0);
+        assert!(state.take_commands().is_empty());
+        state.settings.auto_update = true;
+        for expected in [1, 0] {
+            let again = Event::Storage(state.storage.clone());
+            state.apply(again, 0.0);
+            assert_eq!(state.take_commands().len(), expected, "tried once");
+        }
+        assert!(state.go_to.is_none());
+    }
+
+    #[test]
+    fn a_game_can_be_started_from_a_shortcut() {
+        let mut state = with_game("game.exe");
+        state.take_commands();
+        state.pending_play = Some(8);
+        state.play_pending();
+        assert!(state.take_commands().is_empty(), "not known yet");
+        state.pending_play = Some(7);
+        state.play_pending();
+        assert!(matches!(state.take_commands()[..], [Command::Play { .. }]));
+        assert!(state.pending_play.is_none());
     }
 
     #[test]
@@ -1097,6 +1434,21 @@ mod tests {
         assert!(matches!(state.search, Some((_, Remote::Loading))));
         state.apply(results("portal"), 0.0);
         assert!(matches!(state.search, Some((_, Remote::Ready(_)))));
+    }
+
+    #[test]
+    fn an_open_page_survives_a_new_currency() {
+        let mut state = state();
+        state.show_app(1);
+        state.take_commands();
+        let account = AccountInfo {
+            country: Some("DE".into()),
+            wallet: None,
+        };
+        state.apply(Event::Account(account), 0.0);
+        let commands = state.take_commands();
+        let asked = |command: &Command| matches!(command, Command::LoadStorePage(1));
+        assert!(commands.iter().any(asked));
     }
 
     #[test]

@@ -20,6 +20,8 @@ pub enum WebPage {
     Market,
     Notifications,
     Profile,
+    /// The profile of somebody else.
+    Person(u64),
     Inventory,
     Badges,
     Community,
@@ -106,6 +108,7 @@ impl WebPage {
             Self::Chat => format!("{COMMUNITY}/chat/"),
             Self::Family => format!("{STORE}/account/familymanagement"),
             Self::Cloud => format!("{STORE}/account/remotestorage"),
+            Self::Person(id) => format!("{COMMUNITY}/profiles/{id}/"),
             Self::TradeOffers => return own("tradeoffers/"),
             Self::Screenshots => return own("screenshots/"),
             Self::Community => format!("{COMMUNITY}/"),

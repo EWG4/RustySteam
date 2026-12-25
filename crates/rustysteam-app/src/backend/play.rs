@@ -17,11 +17,20 @@ const CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct PlayRequest {
     pub app_id: u32,
-    pub folder: PathBuf,
-    pub option: LaunchOption,
+    pub program: Program,
     /// Arguments the user has added.
     pub arguments: String,
-    pub uses_vac: bool,
+}
+
+pub enum Program {
+    /// A game from Steam.
+    Game {
+        folder: PathBuf,
+        option: LaunchOption,
+        uses_vac: bool,
+    },
+    /// Something the user has added to the library.
+    Own(PathBuf),
 }
 
 /// Games that were started and have not ended yet.
@@ -84,6 +93,11 @@ impl Sessions {
         });
     }
 
+    pub fn are_running(&self) -> bool {
+        let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
+        !running.is_empty()
+    }
+
     /// Ends a game without asking it to save.
     pub fn stop(&self, app_id: u32) {
         let running = self.running.lock().unwrap_or_else(PoisonError::into_inner);
@@ -122,6 +136,7 @@ impl Sessions {
         }
         let seconds = started.elapsed().as_secs();
         info!(app_id, seconds, "game ended");
+        self.ui.send(Event::Played { app_id, seconds }).await;
         let installs = Arc::clone(&self.installs);
         let save = move || {
             let mut libraries = lock(&installs);
@@ -147,7 +162,18 @@ enum Obstacle {
 }
 
 fn spawn(request: &PlayRequest, steam_is_ready: Option<bool>) -> Result<Child, Obstacle> {
-    let needs = launch::compatibility(&request.folder, request.uses_vac).map_err(|error| {
+    let (folder, option, uses_vac) = match &request.program {
+        Program::Own(program) => {
+            return launch::start_program(request.app_id, program, &request.arguments)
+                .map_err(|error| Obstacle::Other(error.to_string()));
+        }
+        Program::Game {
+            folder,
+            option,
+            uses_vac,
+        } => (folder, option, *uses_vac),
+    };
+    let needs = launch::compatibility(folder, uses_vac).map_err(|error| {
         Obstacle::Other(format!("Could not look through the game's files: {error}"))
     })?;
     let uses_steamworks = match needs {
@@ -163,8 +189,8 @@ fn spawn(request: &PlayRequest, steam_is_ready: Option<bool>) -> Result<Child, O
     };
     launch::start(
         request.app_id,
-        &request.folder,
-        &request.option,
+        folder,
+        option,
         &request.arguments,
         uses_steamworks,
     )
@@ -177,19 +203,39 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn own_programs_are_started_without_steam() {
+        // This test itself is a program that everybody has.
+        let request = PlayRequest {
+            app_id: 1 << 31,
+            program: Program::Own(std::env::current_exe().unwrap()),
+            arguments: "--list".into(),
+        };
+        let mut child = spawn(&request, Some(false)).unwrap();
+        assert!(child.wait().unwrap().success());
+        let program = Program::Own("missing/program".into());
+        let request = PlayRequest { program, ..request };
+        assert!(matches!(
+            spawn(&request, Some(false)),
+            Err(Obstacle::Other(_))
+        ));
+    }
+
+    #[test]
     fn games_that_need_steam_are_not_started() {
         let dir = tempfile::tempdir().unwrap();
         let request = PlayRequest {
             app_id: 1,
-            folder: dir.path().to_owned(),
-            option: LaunchOption {
-                executable: "missing.exe".into(),
-                arguments: String::new(),
-                working_dir: String::new(),
-                description: String::new(),
+            program: Program::Game {
+                folder: dir.path().to_owned(),
+                option: LaunchOption {
+                    executable: "missing.exe".into(),
+                    arguments: String::new(),
+                    working_dir: String::new(),
+                    description: String::new(),
+                },
+                uses_vac: false,
             },
             arguments: String::new(),
-            uses_vac: false,
         };
         let refused = |request: &PlayRequest, ready, text: &str| match spawn(request, Some(ready)) {
             Err(Obstacle::Other(reason)) => reason.contains(text),

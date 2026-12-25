@@ -217,7 +217,7 @@ mod native {
                     let _ = self.view.reload();
                 }
                 if loading {
-                    ui.add(egui::Spinner::new().size(16.0).color(theme::ACCENT));
+                    ui.add(egui::Spinner::new().size(16.0).color(theme::accent()));
                 }
                 let host = parts(&url).map(|(host, _)| host).unwrap_or_default();
                 ui.label(theme::muted(host)).on_hover_text(&url);
